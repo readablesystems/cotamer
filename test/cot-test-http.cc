@@ -2,8 +2,11 @@
 #include "cotamer/http.hh"
 #include "cotamer/http_fields.hh"
 #include <cassert>
+#include <clocale>
 #include <cstring>
+#include <ctime>
 #include <iostream>
+#include <limits>
 #include <print>
 #include <ranges>
 #include <stdexcept>
@@ -1035,6 +1038,82 @@ cot::task<> test_header_setter_ows() {
     co_return;
 }
 
+// TEST: date_header formats HTTP-dates, appends like add_header, and throws
+// without modifying the message for bad names or out-of-range times
+cot::task<> test_date_header() {
+    auto date = [](long long t) {
+        return cot::http_message().date_header("Date", time_t(t)).header("Date");
+    };
+    assert(date(784111777) == "Sun, 06 Nov 1994 08:49:37 GMT");     // RFC 9110 example
+    assert(date(0) == "Thu, 01 Jan 1970 00:00:00 GMT");
+    assert(date(-1) == "Wed, 31 Dec 1969 23:59:59 GMT");
+    assert(date(951825599) == "Tue, 29 Feb 2000 11:59:59 GMT");
+    assert(date(4107542399LL) == "Sun, 28 Feb 2100 23:59:59 GMT");  // not a leap year
+    assert(date(4107542400LL) == "Mon, 01 Mar 2100 00:00:00 GMT");
+    assert(date(-30000000000LL) == "Tue, 04 May 1019 18:40:00 GMT");
+    assert(date(-62135596800LL) == "Mon, 01 Jan 0001 00:00:00 GMT");
+    assert(date(253402300799LL) == "Fri, 31 Dec 9999 23:59:59 GMT");
+
+    // multiple date headers append; the header reaches the wire
+    cot::http_message m(200);
+    m.date_header("Date", 0).date_header("Last-Modified", 784111777);
+    assert(m.header("date") == "Thu, 01 Jan 1970 00:00:00 GMT");
+    assert(m.header("last-modified") == "Sun, 06 Nov 1994 08:49:37 GMT");
+    auto out = co_await serialize(std::move(m));
+    assert(out.contains("\r\nDate: Thu, 01 Jan 1970 00:00:00 GMT\r\n"));
+    assert(out.contains("\r\nLast-Modified: Sun, 06 Nov 1994 08:49:37 GMT\r\n"));
+
+    // errors leave the message alone
+    auto throws = [](auto fn) {
+        try {
+            fn();
+        } catch (const std::invalid_argument&) {
+            return true;
+        }
+        return false;
+    };
+    cot::http_message e(200);
+    assert(throws([&] { e.date_header("Bad Name", 0); }));
+    assert(throws([&] { e.date_header("", 0); }));
+    for (long long t : {-62135596801LL, 253402300800LL,
+                        (long long) std::numeric_limits<time_t>::min(),
+                        (long long) std::numeric_limits<time_t>::max()}) {
+        assert(throws([&] { e.date_header("Date", time_t(t)); }));
+    }
+    assert(!e.has_header("Date") && e.header_begin() == e.header_end());
+}
+
+// TEST: date_header uses English day and month names whatever the locale
+cot::task<> test_date_header_locale() {
+    // find a locale whose strftime names Thursday or January differently
+    std::string old_locale = setlocale(LC_ALL, nullptr);
+    const char* found = nullptr;
+    for (const char* loc : {"fr_FR.UTF-8", "fr_FR.utf8", "de_DE.UTF-8",
+                            "de_DE.utf8", "es_ES.UTF-8", "es_ES.utf8"}) {
+        if (!setlocale(LC_ALL, loc)) {
+            continue;
+        }
+        time_t t = 0;
+        char buf[64];
+        size_t n = strftime(buf, sizeof(buf), "%a %b", gmtime(&t));
+        if (std::string_view(buf, n) != "Thu Jan") {
+            found = loc;
+            break;
+        }
+    }
+    if (!found) {
+        setlocale(LC_ALL, old_locale.c_str());
+        std::cerr << "date_header_locale: skipped, no suitable locale\n";
+        co_return;
+    }
+    cot::http_message m;
+    m.date_header("Date", 0).date_header("Expires", 784111777);
+    std::string d1 = m.header("Date"), d2 = m.header("Expires");
+    setlocale(LC_ALL, old_locale.c_str());
+    assert(d1 == "Thu, 01 Jan 1970 00:00:00 GMT");
+    assert(d2 == "Sun, 06 Nov 1994 08:49:37 GMT");
+}
+
 
 static_assert(std::ranges::forward_range<cot::strings::http_value_list>);
 static_assert(std::ranges::forward_range<cot::strings::http_parameter_list>);
@@ -1421,6 +1500,8 @@ int main(int argc, char* argv[]) {
     run("search_param", test_search_param);
     run("header_value_ows", test_header_value_ows);
     run("header_setter_ows", test_header_setter_ows);
+    run("date_header", test_date_header);
+    run("date_header_locale", test_date_header_locale);
     run("url_view", test_url_view);
     run("absolute_form", test_absolute_form);
     run("http_value_list", test_http_value_list);

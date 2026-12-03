@@ -7,6 +7,7 @@
 #include <optional>
 #include <string>
 #include <memory>
+#include <chrono>
 #include <cstring>
 #include <ctime>
 namespace cotamer {
@@ -168,7 +169,7 @@ public:
     inline http_message& url(std::string url);
     inline http_message& header(std::string_view key, std::string_view value);
     inline http_message& header(std::string_view key, size_t value);
-    inline http_message& date_header(std::string_view key, time_t value);
+    http_message& date_header(std::string_view key, time_t value);
 
     inline http_message& body(std::string body);
     inline http_message& append_body(std::string_view str);
@@ -606,14 +607,6 @@ http_message& http_message::remove_header_if(Pred pred) {
         hpairs_.erase(out, hpairs_.end());
         headers_sparse_ = 1;
     }
-    return *this;
-}
-
-inline http_message& http_message::date_header(std::string_view key, time_t value) {
-    char buf[128];
-    // XXX current locale
-    size_t n = strftime(buf, sizeof(buf), "%a, %d %b %Y %H:%M:%S GMT", gmtime(&value));
-    add_header(key, {buf, n});
     return *this;
 }
 

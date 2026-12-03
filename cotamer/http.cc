@@ -1,6 +1,9 @@
 #include "cotamer/http.hh"
 #include "cotamer/http_fields.hh"
+#include <chrono>
 #include <cstring>
+#include <format>
+#include <stdexcept>
 #if COTAMER_HAVE_NLOHMANN_JSON
 # include <nlohmann/json.hpp>
 #endif
@@ -227,6 +230,31 @@ http_message& http_message::add_header(std::string_view key, std::string_view va
     headers_.append("\r\n", 2);
     hpairs_.emplace_back(name1, name2, name2 + 2, headers_.length() - 2);
     return *this;
+}
+
+// Add a header whose value is `value` as an HTTP-date (RFC 9110 §5.6.7), such
+// as `Sun, 06 Nov 1994 08:49:37 GMT`. HTTP-dates have four-digit years, so
+// throws `std::invalid_argument` unless `value` is in years 0001 to 9999.
+http_message& http_message::date_header(std::string_view key, time_t value) {
+    long long v = value;
+    if (v < -62135596800LL || v > 253402300799LL) {
+        throw std::invalid_argument("HTTP date out of range");
+    }
+    // Compute the date ourselves: `gmtime` isn't thread-safe, and `strftime`
+    // names days and months in the current locale.
+    std::chrono::sys_seconds tp{std::chrono::seconds{v}};
+    auto day = std::chrono::floor<std::chrono::days>(tp);
+    std::chrono::year_month_day ymd{day};
+    std::chrono::hh_mm_ss hms{tp - day};
+    static constexpr char wdays[] = "SunMonTueWedThuFriSat";
+    static constexpr char months[] = "JanFebMarAprMayJunJulAugSepOctNovDec";
+    return add_header(key,
+        std::format("{}, {:02} {} {:04} {:02}:{:02}:{:02} GMT",
+            std::string_view(wdays + 3 * std::chrono::weekday{day}.c_encoding(), 3),
+            unsigned(ymd.day()),
+            std::string_view(months + 3 * (unsigned(ymd.month()) - 1), 3),
+            int(ymd.year()),
+            hms.hours().count(), hms.minutes().count(), hms.seconds().count()));
 }
 
 // Replace framing headers with a Content-Length that matches the body.
