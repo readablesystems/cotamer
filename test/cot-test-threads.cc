@@ -893,6 +893,62 @@ void test_torture_destroy_trigger_race() {
 }
 
 
+// TORTURE: Two threads drop their copies of an `any()` event while one of them
+// triggers a member. No thread may write to the event after dropping its
+// reference. (The window is a few instructions wide, so this stress test
+// rarely catches a regression unless the window is widened by hand.)
+void test_torture_quorum_deref_race() {
+    struct shared_state {
+        cot::event a, q1, q2;
+        std::atomic<unsigned> go{0}, done{0};
+        std::atomic<bool> stop{false};
+        unsigned spin = 0;
+    } s;
+
+    std::thread t1([&] {
+        for (unsigned i = 1; ; ++i) {
+            while (s.go.load(std::memory_order_acquire) != i) {
+                if (s.stop.load(std::memory_order_relaxed)) {
+                    return;
+                }
+            }
+            for (volatile unsigned k = 0; k < s.spin; k = k + 1) {
+            }
+            s.q1 = cot::event(nullptr);         // drop one copy
+            s.done.fetch_add(1, std::memory_order_release);
+        }
+    });
+    std::thread t2([&] {
+        for (unsigned i = 1; ; ++i) {
+            while (s.go.load(std::memory_order_acquire) != i) {
+                if (s.stop.load(std::memory_order_relaxed)) {
+                    return;
+                }
+            }
+            s.a.trigger();                      // triggers the quorum
+            s.q2 = cot::event(nullptr);         // drop the other copy
+            s.done.fetch_add(1, std::memory_order_release);
+        }
+    });
+
+    for (unsigned i = 1; i <= 20000; ++i) {
+        cot::event b;
+        s.a = cot::event();
+        s.q1 = cot::any(s.a, b);
+        s.q2 = s.q1;
+        s.spin = i % 40;
+        s.done.store(0, std::memory_order_relaxed);
+        s.go.store(i, std::memory_order_release);
+        while (s.done.load(std::memory_order_acquire) != 2) {
+        }
+    }
+    s.stop = true;
+    t1.join();
+    t2.join();
+    std::cerr << "torture_quorum_deref_race: ok\n";
+}
+
+
 // TORTURE: Mutex shared/exclusive contention across threads.
 // Each thread runs coroutines that repeatedly lock the mutex (exclusive or
 // shared), check mutual-exclusion invariants, then unlock. Exercises the
@@ -1278,6 +1334,7 @@ int main(int argc, char* argv[]) {
     run("leak_await", test_leak_await);
     run("cross_thread_await_task", test_cross_thread_await_task);
     run("torture_destroy_trigger_race", test_torture_destroy_trigger_race);
+    run("torture_quorum_deref_race", test_torture_quorum_deref_race);
     run("torture_mutex", test_torture_mutex);
     run("torture_mutex_trylock", test_torture_mutex_trylock);
     run("thread_event_empty", test_thread_event_empty);

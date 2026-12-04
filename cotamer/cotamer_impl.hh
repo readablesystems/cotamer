@@ -685,11 +685,20 @@ struct quorum_event_body : event_body {
         return members_.empty() ? qf | ef_empty_members : qf;
     }
 
+    // Drop a reference from `event_handle`.
+    //
+    // A quorum_event_body is kept alive by handle references, counted in
+    // `refcount_`, and member references, listed in `members_` and protected by
+    // `lock_`. Members remove themselves when triggered (by calling
+    // `trigger_member`) or are culled after trigger (when the last handle
+    // reference is dropped). The link between `members_` and reference counts
+    // means that the lock must be held while decrementing `refcount_` from 1 to
+    // 0; otherwise there could be a race between `trigger_member` deleting the
+    // body and this function deleting the body.
     void hard_deref() {
-        // This may not actually delete!
         auto f = lock();
         if (refcount_.fetch_sub(1, std::memory_order_acq_rel) != 1) {
-            unlock(f);
+            unlock(f);      // other handles remain
             return;
         }
         if (!(f & ef_triggered)) {
@@ -698,7 +707,7 @@ struct quorum_event_body : event_body {
         if (f & ef_empty_members) {
             delete this;
         } else {
-            unlock(f); // One of the concurrent trigger()s will delete us.
+            unlock(f);      // a triggering member's `trigger_member` deletes us
         }
     }
 
@@ -850,16 +859,19 @@ inline event_handle::~event_handle() {
     if (!eb_) {
         return;
     }
-    auto f = eb_->relaxed_flags();
-    if ((f & (ef_quorum | ef_empty_members)) == ef_quorum) {
-        static_cast<quorum_event_body*>(eb_)->hard_deref();
-    } else if (eb_->refcount_.fetch_sub(1, std::memory_order_acq_rel) != 1) {
-        // do nothing
-    } else if (f & ef_quorum) {
-        delete static_cast<quorum_event_body*>(eb_);
-    } else {
-        delete eb_;
+    // `ef_quorum` never changes, so a relaxed read is enough
+    if (!(eb_->relaxed_flags() & ef_quorum)) {
+        if (eb_->refcount_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            delete eb_;
+        }
+        return;
     }
+    // quorum: exit early, without locking, if a reference still exists
+    auto ref = eb_->refcount_.load(std::memory_order_acquire);
+    if (ref > 1 && eb_->refcount_.compare_exchange_weak(ref, ref - 1, std::memory_order_acq_rel)) {
+        return;
+    }
+    static_cast<quorum_event_body*>(eb_)->hard_deref();
 }
 
 inline void event_handle::swap(event_handle& x) noexcept {

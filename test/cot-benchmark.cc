@@ -1,8 +1,11 @@
 #include "cotamer/cotamer.hh"
+#include <atomic>
+#include <cassert>
 #include <chrono>
 #include <cstring>
 #include <iostream>
 #include <print>
+#include <thread>
 #include <vector>
 
 // Many of the benchmarks in this file were written with, or by, Claude Code.
@@ -74,6 +77,54 @@ void bench(const char* name, F fn, double min_time = 1.0) {
                total_iters, total_wall);
 }
 
+
+// Run `nthreads` threads for `min_time` seconds. Each copies and drops a
+// handle to the same event, `e`, as fast as it can; one iteration is one copy
+// and drop. The time reported is per thread, so it would not change with
+// `nthreads` if the threads did not contend. The rate is the total over all
+// threads.
+void bench_handles(const char* name, const cot::event& e, unsigned nthreads,
+                   double min_time = 1.0) {
+    std::atomic<bool> go{false}, stop{false};
+    std::atomic<unsigned long> total_iters{0};
+    std::atomic<long long> total_ns{0};
+
+    std::vector<std::thread> threads;
+    for (unsigned i = 0; i != nthreads; ++i) {
+        threads.emplace_back([&] {
+            while (!go.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            unsigned long iters = 0;
+            auto start = steady_clock::now();
+            while (!stop.load(std::memory_order_relaxed)) {
+                for (int k = 0; k != 1000; ++k) {
+                    cot::event copy(e);
+                }
+                iters += 1000;
+            }
+            auto elapsed = steady_clock::now() - start;
+            total_iters += iters;
+            total_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count();
+        });
+    }
+    go.store(true, std::memory_order_release);
+    std::this_thread::sleep_for(std::chrono::duration<double>(min_time));
+    stop.store(true, std::memory_order_relaxed);
+    for (auto& t : threads) {
+        t.join();
+    }
+
+    double thread_seconds = total_ns / 1e9;
+    double wall = thread_seconds / nthreads;
+    double ns_per_iter = double(total_ns) / total_iters;
+    double iters_per_sec = total_iters / wall;
+
+    results.push_back({name, iters_per_sec, ns_per_iter, total_iters, wall});
+    std::print(std::cerr, "{:40s}  {:12.0f} iter/s  {:10.1f} ns/iter  "
+               "({} iters in {:.2f}s)\n",
+               name, iters_per_sec, ns_per_iter, total_iters.load(), wall);
+}
 
 // --- Benchmarks ---
 
@@ -166,19 +217,17 @@ cot::task<> bench_race_task_vs_event() {
 int main(int argc, char* argv[]) {
     unsigned ran = 0;
 
-    auto run = [&](const char* name, auto fn) {
+    auto selected = [&](const char* name) {
         bool found = argc == 1;
         for (int argi = 1; !found && argi < argc; ++argi) {
             found = strcmp(name, argv[argi]) == 0;
         }
-        if (!found) {
-            return;
-        }
-        ++ran;
-        bench(name, fn);
+        ran += found;
+        return found;
     };
 
-#define RUN_BENCH(name) run(#name, bench_##name)
+#define RUN_BENCH(name) \
+    if (selected(#name)) { bench(#name, bench_##name); }
     RUN_BENCH(race_2);
     RUN_BENCH(race_5);
     RUN_BENCH(race_10);
@@ -186,6 +235,25 @@ int main(int argc, char* argv[]) {
     RUN_BENCH(race_sequential_100);
     RUN_BENCH(race_void);
     RUN_BENCH(race_task_vs_event);
+
+    // Several threads copy and drop handles to one triggered event: `plain`
+    // is an ordinary event and `quorum` is an `any()`.
+    cot::event plain, member;
+    cot::event quorum = cot::any(member, cot::event());
+    plain.trigger();
+    member.trigger();
+    assert(quorum.triggered());
+
+#define RUN_HANDLES(ev, n) \
+    if (selected(#ev "_handles_" #n)) { bench_handles(#ev "_handles_" #n, ev, n); }
+    RUN_HANDLES(plain, 1);
+    RUN_HANDLES(plain, 2);
+    RUN_HANDLES(plain, 4);
+    RUN_HANDLES(plain, 8);
+    RUN_HANDLES(quorum, 1);
+    RUN_HANDLES(quorum, 2);
+    RUN_HANDLES(quorum, 4);
+    RUN_HANDLES(quorum, 8);
 
     if (ran == 0) {
         std::print(std::cerr, "No matching benchmarks\n");
