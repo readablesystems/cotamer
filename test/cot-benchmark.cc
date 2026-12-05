@@ -212,6 +212,27 @@ cot::task<> bench_race_task_vs_event() {
 }
 
 
+// Benchmark: co_await 100 tasks that complete without suspending.
+cot::task<> bench_await_immediate_100() {
+    auto imm = []() -> cot::task<int> { co_return 42; };
+    for (int i = 0; i < 100; ++i) {
+        auto r = co_await imm();
+        (void) r;
+    }
+}
+
+// Benchmark: co_await 100 tasks that each suspend once before completing.
+cot::task<> bench_await_suspended_100() {
+    auto susp = []() -> cot::task<int> {
+        co_await cot::asap();
+        co_return 42;
+    };
+    for (int i = 0; i < 100; ++i) {
+        auto r = co_await susp();
+        (void) r;
+    }
+}
+
 // --- Main ---
 
 int main(int argc, char* argv[]) {
@@ -235,6 +256,8 @@ int main(int argc, char* argv[]) {
     RUN_BENCH(race_sequential_100);
     RUN_BENCH(race_void);
     RUN_BENCH(race_task_vs_event);
+    RUN_BENCH(await_immediate_100);
+    RUN_BENCH(await_suspended_100);
 
     // Several threads copy and drop handles to one triggered event: `plain`
     // is an ordinary event and `quorum` is an `any()`.

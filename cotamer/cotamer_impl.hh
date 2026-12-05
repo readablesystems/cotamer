@@ -172,6 +172,7 @@ struct task_promise_base {
     event_handle resolution_;              // resolution event (lazily created)
     event_handle interest_;                // interest event (lazily created)
     uintptr_t awaiter_ = 0UL;              // coroutine/event awaiting me
+    task_promise_base* awaiting_ = nullptr; // coroutine I am awaiting, if any
     task_promise_base* forward_ = nullptr; // awaited forward coroutine, if any
 #if COTAMER_STATS
     std::string description_;              // applied by co_await describe(str)
@@ -186,6 +187,16 @@ struct task_promise_base {
         COTAMER_STAT_INCR(promises_allocated);
     }
     inline ~task_promise_base() {
+        // A task passed to a combinator by reference must not be destroyed
+        // while the combinator is waiting on it.
+        assert(!(awaiter_ & 1UL) && "task<T> destroyed while being awaited");
+        // Break the links between an awaiting coroutine and its awaitee,
+        // whichever is destroyed first. If the awaitee goes first, the
+        // awaiting coroutine never resumes.
+        if (awaiting_) {
+            awaiting_->awaiter_ = 0;
+        }
+        clear_awaiter();
         COTAMER_STAT_INCR(promises_destroyed);
     }
 
@@ -1069,6 +1080,7 @@ inline std::coroutine_handle<> task_promise_base::prepare_awaiter(task_promise_b
     }
     // record awaiter in awaitee’s promise
     awaiter_ = reinterpret_cast<uintptr_t>(&awaiter);
+    awaiter.awaiting_ = this;
     // mark resolution point forwarding
     if (forwarded_) {
         forwarded_ = false;
@@ -1092,9 +1104,17 @@ inline std::coroutine_handle<> task_promise_base::prepare_awaiter(task_promise_b
     return std::noop_coroutine();
 }
 
+// clear_awaiter - undo `prepare_awaiter` when the awaiting coroutine resumes
+// or the awaitee is destroyed
+
 inline void task_promise_base::clear_awaiter() {
     auto aw = awaiter();
-    if (aw && aw->forward_) {
+    if (!aw) {
+        return;
+    }
+    awaiter_ = 0;
+    aw->awaiting_ = nullptr;
+    if (aw->forward_) {
         aw->forward_ = nullptr;
         aw->resolving_ = false;
         aw->resolution_ = nullptr;
@@ -1269,11 +1289,6 @@ inline bool task<T>::resolve() {
 template <typename T>
 inline event task<T>::resolution() {
     return handle_ ? handle_.promise().resolution() : event();
-}
-
-template <typename T>
-inline event task<T>::completion() {
-    return resolution();
 }
 
 template <typename T>

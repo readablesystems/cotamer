@@ -1909,6 +1909,52 @@ cot::task<> test_race_reference() {
     std::cerr << "test_race_reference: ok\n";
 }
 
+// TEST: a coroutine awaits a task it doesn't own (`co_await t`, where `t`
+// lives elsewhere), and one of the two is destroyed. If the coroutine goes
+// first, the task keeps running and must not resume it. If the task goes
+// first, the coroutine never resumes and can be destroyed later.
+cot::task<> test_await_reference_destroyed() {
+    int resumed = 0;
+    auto slow = [](int v) -> cot::task<int> {
+        co_await cot::after(10s);
+        co_return v;
+    };
+    auto waiter = [&](cot::task<int>& t) -> cot::task<int> {
+        int v = co_await t;
+        ++resumed;
+        co_return v;
+    };
+
+    // destroyed directly
+    auto t1 = slow(1);
+    {
+        auto w = waiter(t1);
+        assert(!w.done());
+    }
+    co_await cot::after(20s);
+    assert(t1.done() && resumed == 0);
+
+    // destroyed because it lost an `attempt()`
+    auto t2 = slow(2);
+    auto r = co_await cot::attempt(waiter(t2), cot::after(1s));
+    assert(!r);
+    co_await cot::after(20s);
+    assert(t2.done() && resumed == 0);
+
+    // the tasks still hold their results
+    assert(co_await t1 == 1 && co_await t2 == 2);
+
+    // the awaited task is destroyed first
+    {
+        std::optional<cot::task<int>> t3(slow(3));
+        auto w = waiter(*t3);
+        t3.reset();
+        co_await cot::after(20s);
+        assert(!w.done() && resumed == 0);
+    }
+    std::cerr << "test_await_reference_destroyed: ok\n";
+}
+
 // TEST: attempt(recv(), timeout) does not drop messages on success
 cot::task<> test_resolution_attempt() {
     port p;
@@ -2906,6 +2952,7 @@ int main(int argc, char* argv[]) {
     run("port_receive", test_port_receive);
     run("resolution_race", test_resolution_race);
     run("race_reference", test_race_reference);
+    run("await_reference_destroyed", test_await_reference_destroyed);
     run("resolution_attempt", test_resolution_attempt);
     run("resolution_attempt_delayed", test_resolution_attempt_delayed);
     run("resolution_cancelled_before", test_resolution_cancelled_before);

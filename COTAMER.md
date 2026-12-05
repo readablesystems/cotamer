@@ -6,18 +6,17 @@ deterministic virtual time. Programs are structured around tasks and events.
 
 ## Tasks
 
-A **task** is a function that can suspend processing and resume later—in
-technical terms, a [**coroutine**](https://en.wikipedia.org/wiki/Coroutine).
-Tasks use two special C++ keywords:
+A [**coroutine**](https://en.wikipedia.org/wiki/Coroutine) is a function that
+can suspend processing and resume later. C++ coroutines use two special
+keywords:
 
-- `co_await E` — pause until `E` is ready, then continue.
-- `co_return value` — finish the task and return a value.
+- `co_return value` — finish the current coroutine and return a value.
+- `co_await E` — pause until `E` is ready, then resume (with `E`’s return value,
+  if any).
 
-A function that is a task must return the type `cotamer::task<T>`, where `T`
-is the type of the `co_return` value. (Tasks that produce no value return
-`cotamer::task<>`.)
-
-Here is a complete program with two tasks:
+Cotamer coroutines are called **tasks**. They return type `cotamer::task<T>`,
+where `T` is the type of the `co_return` value. (Coroutines that produce no
+value return `cotamer::task<>`.) Here is a complete program with two coroutines:
 
 ```cpp
 #include "cotamer/cotamer.hh"
@@ -50,9 +49,9 @@ A task begins running as soon as it is called, and keeps running until it hits
 a `co_await`. Then it suspends and other tasks get a chance to run. When the
 awaited event or task becomes ready, the task resumes where it left off.
 
-`co_await t` on a `task<T>` produces the task’s return value. If the task
-threw an exception, `co_await` rethrows it in the awaiting coroutine. At most
-one coroutine can `co_await` a given task.
+`co_await t` on a `task<T>` produces the corresponding coroutine’s return value.
+If `t` threw an exception, `co_await t` rethrows that exception. At most one
+coroutine can `co_await` a given task `t`.
 
 The `main` function starts `main_task`, which starts `slow_add`. Both
 `slow_add` and `main_task` then suspend themselves, `slow_add` waiting on a
@@ -169,6 +168,26 @@ the value of the first `task` parameter to complete.
 
 ## Task lifetime
 
+The `cot::task<T>` object is the handle to a running coroutine. It normally
+lives in the coroutine awaiting its value, either as a temporary or a local
+variable. Some typical examples:
+
+```cpp
+cot::task<> typical() {
+    // Call and wait. The task is a temporary that lasts for the `co_await`.
+    int a = co_await slow_add(1, 2);
+
+    // Start now, wait later. Both tasks run while this coroutine does
+    // other work. Each is a local variable until it is awaited.
+    auto t1 = slow_add(3, 4);
+    auto t2 = slow_add(5, 6);
+    int b = co_await t1;
+    int c = co_await t2;
+
+    ...
+}
+```
+
 Coroutine data, such as local variables, is normally tied to the lifetime of
 the corresponding `task<T>` object. When the `task` goes out of scope or is
 destroyed, all data associated with its coroutine is destroyed too.
@@ -211,6 +230,8 @@ int main() {
 // printer(1) completed
 ```
 
+Detached `task`s cannot be `co_await`ed.
+
 Task combinators can take their task arguments by value or by reference. Tasks
 passed by value are automatically cancelled if they lose the race (because
 their `task` lifetime is tied to the combinator); tasks passed by reference
@@ -250,6 +271,11 @@ cot::task<> print_by_move() {
 }
 ```
 
+Be careful when a `task` object is stored somewhere other than the coroutine
+that awaits it, such as in a class member or in dynamically allocated memory. If
+a `task` object is destroyed while another coroutine is awaiting it, the result
+can be undefined behavior.
+
 
 ## Event loop
 
@@ -262,8 +288,8 @@ there’s nothing left for it to do: no unblocked tasks, no timers, and no file
 descriptor or signal interest.
 
 A `cotamer::driver_guard` token keeps `cotamer::loop()` alive and processing
-events even if the loop has no other work. This is useful when suspending on
-an event managed outside of Cotamer. For example, this function creates a
+events even if the loop has no other work. This is useful when suspending on an
+event managed outside of Cotamer. For example, the following function creates a
 non-blocking wrapper around the blocking `stat()` system call. The
 `driver_guard` prevents Cotamer from terminating until the `nonblocking_stat`
 call resolves.
@@ -293,8 +319,8 @@ cot::task<struct stat> nonblocking_stat(std::string path) {
 }
 ```
 
-Alternatively, call `cotamer::keepalive(e)` to keep the current driver loop
-running until `event e` triggers.
+As an alternative to `cot::driver_guard`, the `cot::keepalive(event e)` function
+keeps the current driver loop alive until `e` triggers.
 
 The `cotamer::clear()` function causes a driver loop to exit even if it has
 outstanding events. `cotamer::clear()` unregisters all file descriptor events
