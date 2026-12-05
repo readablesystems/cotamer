@@ -798,56 +798,6 @@ void test_leak_await() {
 }
 
 
-// TEST: Cross-thread task await. Co_awaiting a task created on a different
-// driver should throw cotamer_error with code cross_driver_await.
-void test_cross_thread_await_task() {
-    std::atomic<int> phase{0};
-    std::optional<cot::task<int>> f_task;
-    bool got_error = false;
-
-    std::thread thread_a([&] {
-        auto fn = [&]() -> cot::task<int> {
-            co_await cot::after(std::chrono::hours(1000));
-            co_return 42;
-        };
-        f_task.emplace(fn());
-
-        phase.store(1, std::memory_order_release);
-        while (phase.load(std::memory_order_acquire) < 2) {
-            std::this_thread::yield();
-        }
-    });
-
-    std::thread thread_b([&] {
-        while (phase.load(std::memory_order_acquire) < 1) {
-            std::this_thread::yield();
-        }
-
-        // co_await of a task from thread A's driver should throw
-        auto consumer = [&]() -> cot::task<> {
-            try {
-                co_await std::move(*f_task);
-                assert(false && "should have thrown");
-            } catch (const cot::cotamer_error& e) {
-                assert(e.code() == cot::cotamer_errc::cross_driver_await);
-                got_error = true;
-            }
-        };
-        auto c = consumer();
-        cot::loop();
-
-        assert(c.done());
-        phase.store(2, std::memory_order_release);
-    });
-
-    thread_a.join();
-    thread_b.join();
-
-    assert(got_error && "should have caught cotamer_error");
-    std::cerr << "cross_thread_await_task: ok\n";
-}
-
-
 // TORTURE: Race between event_handle::~event_handle (destroy) and
 // trigger_member on the same quorum. Thread A triggers member event `e`,
 // Thread B drops the last explicit handle to the quorum. The dangerous
@@ -1332,7 +1282,6 @@ int main(int argc, char* argv[]) {
     run("leak_any", test_leak_any);
     run("leak_nested", test_leak_nested);
     run("leak_await", test_leak_await);
-    run("cross_thread_await_task", test_cross_thread_await_task);
     run("torture_destroy_trigger_race", test_torture_destroy_trigger_race);
     run("torture_quorum_deref_race", test_torture_quorum_deref_race);
     run("torture_mutex", test_torture_mutex);

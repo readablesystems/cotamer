@@ -39,6 +39,9 @@ constexpr uint32_t ef_interest = 1024;    // this quorum has 1 interest{}
 // exception thrown during driver::clearing()
 struct clearing_exception {};
 
+// terminate the program because of an unrecoverable programming error
+[[noreturn]] void fatal(cotamer_errc ec) noexcept;
+
 inline void spinlock_hint() {
 #if defined(__x86_64__)
     _mm_pause();
@@ -230,6 +233,7 @@ struct task_promise_base {
     inline event_handle& make_interest();
     inline event resolution();
     bool resolve();
+    void detach();
     inline std::coroutine_handle<> prepare_awaiter(task_promise_base&);
     inline void clear_awaiter();
     inline void resolution_point();
@@ -1066,11 +1070,11 @@ inline event task_promise_base::resolution() {
 // call `awaitee.promise().prepare_awaiter(awaiter.promise())`
 
 inline std::coroutine_handle<> task_promise_base::prepare_awaiter(task_promise_base& awaiter) {
-    // check task compatibility: same driver, awaitee detached
+    // check task compatibility: same driver, awaitee not detached
     if (home_ != awaiter.home_) {
-        throw cotamer_error(cotamer_errc::cross_driver_await);
+        fatal(cotamer_errc::cross_driver_await);
     } else if (detached_) {
-        throw cotamer_error(cotamer_errc::detached_await);
+        fatal(cotamer_errc::empty_await);
     }
     // awaiter is interested in awaitee
     if (interest_) {
@@ -1306,15 +1310,10 @@ inline void task<T>::start() {
 
 template <typename T>
 inline void task<T>::detach() {
-    if (!handle_) {
-        return;
+    if (handle_) {
+        handle_.promise().detach();
+        handle_ = nullptr;
     }
-    auto& p = handle_.promise();
-    p.detached_ = true;
-    if (p.resolving_) {
-        handle_.destroy();
-    }
-    handle_ = nullptr;
 }
 
 template <typename T>
@@ -1327,6 +1326,9 @@ inline void task<T>::destroy() {
 
 template <typename T>
 inline detail::task_awaiter<T> task<T>::operator co_await() const noexcept {
+    if (!handle_) {
+        detail::fatal(cotamer_errc::empty_await);
+    }
     return detail::task_awaiter<T>{handle_};
 }
 
@@ -1897,7 +1899,7 @@ task<std::variant<task_alternative_type_t<Ts>...>> first(Ts&&... ts) {
 
 template <typename T>
 task<T> forward(task<T> t) {
-    if (!t.done()) {
+    if (!t.empty() && !t.done()) {
         t.handle_.promise().forwarded_ = true;
     }
     return t;

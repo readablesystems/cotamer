@@ -281,19 +281,34 @@ bool task_promise_base::resolve() {
             // not linked another task to it; it cannot be resolved yet
             return false;
         }
+        // a task can be resolved only on its home driver
+        if (home_ != driver::current.get()) {
+            fatal(cotamer_errc::cross_driver_await);
+        }
         // move past resolution point and clear stale resolution event
         resolving_ = false;
         resolution_ = nullptr;
         // Once any cot::forward()ed awaitee has resolved, run this task to see
         // if it can complete past its resolution point.
         if (!forward_ || forward_->resolve()) {
-            if (home_ != driver::current.get()) {
-                throw cotamer_error(cotamer_errc::cross_driver_await);
-            }
             in_resolve_ = true;
             handle();
             in_resolve_ = false;
         }
+    }
+}
+
+// detach - let the coroutine run to completion on its own; it is destroyed
+// when it completes, or now if it is waiting at a resolution point
+
+void task_promise_base::detach() {
+    // a task cannot be detached while a coroutine or combinator awaits it
+    if (awaiter_) {
+        fatal(cotamer_errc::empty_await);
+    }
+    detached_ = true;
+    if (resolving_) {
+        base_handle().destroy();
     }
 }
 
@@ -390,12 +405,22 @@ constexpr const char* cotamer_error::message(cotamer_errc ec) noexcept {
     switch (ec) {
     case cotamer_errc::cross_driver_await:
         return "cannot co_await a task created on a different driver";
-    case cotamer_errc::detached_await:
-        return "cannot co_await a detached task";
+    case cotamer_errc::empty_await:
+        return "invalid co_await on empty/detached task";
     case cotamer_errc::unreachable:
         return "executing unreachable code";
     default:
         return "unknown cotamer error";
+    }
+}
+
+void detail::fatal(cotamer_errc ec) noexcept {
+    // Call `std::terminate` with a `cotamer_error` active, so the terminate
+    // handler can report it
+    try {
+        throw cotamer_error(ec);
+    } catch (...) {
+        std::terminate();
     }
 }
 

@@ -2829,6 +2829,8 @@ cot::task<> test_empty_task() {
     t.start();
     t.detach();
     t.destroy();
+    // forwarding an empty task returns an empty task
+    assert(cot::forward(cot::task<int>()).empty());
     // void variant
     cot::task<> tv;
     assert(tv.empty());

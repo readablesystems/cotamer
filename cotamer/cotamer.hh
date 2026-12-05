@@ -594,7 +594,7 @@ private:
 
 enum class cotamer_errc {
     cross_driver_await = 1,
-    detached_await = 2,
+    empty_await = 2,
     unreachable = 3
 };
 
