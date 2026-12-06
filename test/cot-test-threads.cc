@@ -920,7 +920,7 @@ void test_torture_mutex() {
         auto worker = [&]() -> cot::task<> {
             for (int i = 0; i < OPS_PER_THREAD; ++i) {
                 if (i % 3 == 0) {
-                    co_await m.lock();
+                    cot::unique_lock guard(co_await m.lock());
                     int excl = active_exclusive.fetch_add(1) + 1;
                     int shared = active_shared.load();
                     if (excl != 1 || shared != 0) {
@@ -928,9 +928,9 @@ void test_torture_mutex() {
                     }
                     std::this_thread::yield();
                     active_exclusive.fetch_sub(1);
-                    m.unlock();
+                    guard.unlock();
                 } else {
-                    co_await m.lock_shared();
+                    cot::shared_lock guard(co_await m.lock_shared());
                     int excl = active_exclusive.load();
                     active_shared.fetch_add(1);
                     if (excl != 0) {
@@ -938,7 +938,7 @@ void test_torture_mutex() {
                     }
                     std::this_thread::yield();
                     active_shared.fetch_sub(1);
-                    m.unlock_shared();
+                    guard.unlock();
                 }
             }
             completed.fetch_add(1);
@@ -983,23 +983,23 @@ void test_torture_mutex_trylock() {
         auto worker = [&]() -> cot::task<> {
             for (int i = 0; i < OPS_PER_THREAD; ++i) {
                 if (i % 3 == 0) {
-                    co_await m.lock();
+                    cot::unique_lock guard(co_await m.lock());
                     int excl = active_exclusive.fetch_add(1) + 1;
                     int shared = active_shared.load();
                     if (excl != 1 || shared != 0) {
                         violations.fetch_add(1);
                     }
                     active_exclusive.fetch_sub(1);
-                    m.unlock();
+                    guard.unlock();
                 } else {
-                    co_await m.lock_shared();
+                    cot::shared_lock guard(co_await m.lock_shared());
                     int excl = active_exclusive.load();
                     active_shared.fetch_add(1);
                     if (excl != 0) {
                         violations.fetch_add(1);
                     }
                     active_shared.fetch_sub(1);
-                    m.unlock_shared();
+                    guard.unlock();
                 }
             }
             completed.fetch_add(1);
@@ -1148,7 +1148,7 @@ void test_lock_drop_vs_grant() {
             }
             {
                 cot::unique_lock g(m, std::defer_lock);
-                (void) g.lock();        // pending: main holds the mutex
+                auto me = g.lock();     // pending: main holds the mutex
                 pending.store(r, std::memory_order_release);
             }                           // `g` drops the request (or unlocks)
             dropped.store(r, std::memory_order_release);
@@ -1174,6 +1174,336 @@ void test_lock_drop_vs_grant() {
     dropper.join();
     assert(leaked == 0 && "mutex left held by a dropped request");
     std::cerr << "lock_drop_vs_grant: ok\n";
+}
+
+// TEST: a coroutine waiting for a mutex is destroyed while another thread
+// unlocks the mutex (and so may grant its request); the mutex is never left
+// held
+void test_waiter_destroy_vs_grant() {
+    constexpr int ROUNDS = 100000;
+    cot::mutex m;
+    std::atomic<int> round{-1}, pending{-1}, go{-1}, dropped{-1};
+    std::thread dropper([&] {
+        auto waiter = [&](bool shared) -> cot::task<> {
+            if (shared) {
+                cot::shared_lock g(co_await m.lock_shared());
+            } else {
+                cot::unique_lock g(co_await m.lock());
+            }
+        };
+        for (int r = 0; r != ROUNDS; ++r) {
+            while (round.load(std::memory_order_acquire) != r) {
+            }
+            {
+                auto t = waiter(r % 2); // waits: main holds the mutex
+                pending.store(r, std::memory_order_release);
+                while (go.load(std::memory_order_acquire) != r) {
+                }
+            }                           // destroyed, maybe after the grant
+            dropped.store(r, std::memory_order_release);
+        }
+    });
+    int leaked = 0;
+    for (int r = 0; r != ROUNDS; ++r) {
+        bool locked = m.try_lock();
+        assert(locked);
+        round.store(r, std::memory_order_release);
+        while (pending.load(std::memory_order_acquire) != r) {
+        }
+        go.store(r, std::memory_order_release);
+        m.unlock();                     // races with the destruction; may grant
+        while (dropped.load(std::memory_order_acquire) != r) {
+        }
+        if (m.try_lock()) {
+            m.unlock();
+        } else {
+            ++leaked;                   // held by nobody
+            r % 2 ? m.unlock_shared() : m.unlock();
+        }
+    }
+    dropper.join();
+    assert(leaked == 0 && "mutex left held by a destroyed waiter");
+    std::cerr << "waiter_destroy_vs_grant: ok\n";
+}
+
+// TEST: a lock guard's attempt is dropped (as after a timeout) while another
+// thread unlocks the mutex. The guard may get the mutex or not; but once it
+// reports that it does not own the mutex, it never owns it later, and it can
+// ask again.
+void test_guard_attempt_drop_vs_grant() {
+    constexpr int ROUNDS = 100000;
+    cot::mutex m;
+    std::atomic<int> round{-1}, pending{-1}, checked{-1}, unlocked{-1}, finished{-1};
+    std::atomic<bool> go{false};
+    int late = 0;
+    std::thread waiter([&] {
+        for (int r = 0; r != ROUNDS; ++r) {
+            while (round.load(std::memory_order_acquire) != r) {
+            }
+            cot::unique_lock g(m, std::defer_lock);
+            {
+                auto me = g.lock();         // pending: main holds the mutex
+                pending.store(r, std::memory_order_release);
+                while (!go.load(std::memory_order_acquire)) {
+                }
+            }                               // attempt dropped (or granted)
+            bool owned = g.owns_lock();
+            checked.store(r, std::memory_order_release);
+            while (unlocked.load(std::memory_order_acquire) != r) {
+            }
+            late += !owned && g.owns_lock();
+            if (!g.owns_lock()) {
+                // the mutex is free, so a new request is granted at once
+                auto me = g.lock();
+                assert(me.triggered() && g.owns_lock());
+            }
+            g.unlock();
+            finished.store(r, std::memory_order_release);
+        }
+    });
+    for (int r = 0; r != ROUNDS; ++r) {
+        bool locked = m.try_lock();
+        assert(locked);
+        go.store(false, std::memory_order_release);
+        round.store(r, std::memory_order_release);
+        while (pending.load(std::memory_order_acquire) != r) {
+        }
+        go.store(true, std::memory_order_release);
+        m.unlock();                     // races with the drop
+        while (checked.load(std::memory_order_acquire) != r) {
+        }
+        unlocked.store(r, std::memory_order_release);
+        while (finished.load(std::memory_order_acquire) != r) {
+        }
+    }
+    waiter.join();
+    assert(late == 0 && "dropped attempt granted after owns_lock() said no");
+    std::cerr << "guard_attempt_drop_vs_grant: ok\n";
+}
+
+// TEST: a lock guard asks for the mutex (`guard.lock()`) while another thread
+// unlocks it. While the returned event is alive the request stays in line,
+// so once the unlock has finished, the guard owns the mutex.
+void test_lock_event_vs_unlock() {
+    constexpr int ROUNDS = 200000;
+    cot::mutex m;
+    std::atomic<int> round{-1}, asked{-1}, unlocked{-1}, finished{-1};
+    int lost = 0;
+    std::thread waiter([&] {
+        for (int r = 0; r != ROUNDS; ++r) {
+            while (round.load(std::memory_order_acquire) != r) {
+            }
+            cot::unique_lock g(m, std::defer_lock);
+            cot::event e = g.lock();        // races with main's unlock
+            asked.store(r, std::memory_order_release);
+            while (unlocked.load(std::memory_order_acquire) != r) {
+            }
+            lost += !e.triggered() || !g.owns_lock();
+            e = cot::event();
+            if (g.owns_lock()) {
+                g.unlock();
+            }
+            finished.store(r, std::memory_order_release);
+        }
+    });
+    for (int r = 0; r != ROUNDS; ++r) {
+        bool locked = m.try_lock();
+        assert(locked);
+        round.store(r, std::memory_order_release);
+        m.unlock();
+        while (asked.load(std::memory_order_acquire) != r) {
+        }
+        unlocked.store(r, std::memory_order_release);
+        while (finished.load(std::memory_order_acquire) != r) {
+        }
+    }
+    waiter.join();
+    assert(lost == 0 && "live lock request skipped by a concurrent unlock");
+    std::cerr << "lock_event_vs_unlock: ok\n";
+}
+
+// TEST: a lock request’s event is triggered by hand while another thread
+// unlocks the mutex. Only the mutex’s own trigger grants the lock, so
+// afterward the guard owns the mutex exactly when the mutex is held. Rounds
+// rotate between hand trigger first, unlock first, and a race.
+void test_hand_trigger_vs_grant() {
+    constexpr int ROUNDS = 200000;
+    cot::mutex m;
+    std::atomic<int> round{-1}, asked{-1}, go{-1}, unlocked{-1}, finished{-1};
+    int wrong = 0, granted[3] = {0, 0, 0};
+    std::thread waiter([&] {
+        for (int r = 0; r != ROUNDS; ++r) {
+            while (round.load(std::memory_order_acquire) != r) {
+            }
+            cot::unique_lock g(m, std::defer_lock);
+            cot::event e = g.lock();        // in line: main holds the mutex
+            if (r % 3 == 0) {
+                e.trigger();                // before main can unlock
+            }
+            asked.store(r, std::memory_order_release);
+            // wait until main has unlocked, or is just about to
+            auto& ready = r % 3 == 1 ? unlocked : go;
+            while (ready.load(std::memory_order_acquire) != r) {
+            }
+            e.trigger();
+            while (unlocked.load(std::memory_order_acquire) != r) {
+            }
+            bool owns = g.owns_lock();
+            bool was_free = m.try_lock();
+            if (was_free) {
+                m.unlock();
+            }
+            wrong += owns == was_free;
+            granted[r % 3] += owns;
+            if (owns) {
+                g.unlock();                 // before main starts the next round
+            }
+            finished.store(r, std::memory_order_release);
+        }
+    });
+    for (int r = 0; r != ROUNDS; ++r) {
+        bool locked = m.try_lock();
+        assert(locked);
+        round.store(r, std::memory_order_release);
+        while (asked.load(std::memory_order_acquire) != r) {
+        }
+        go.store(r, std::memory_order_release);
+        m.unlock();
+        unlocked.store(r, std::memory_order_release);
+        while (finished.load(std::memory_order_acquire) != r) {
+        }
+    }
+    waiter.join();
+    assert(wrong == 0 && "guard and mutex disagree about a hand-triggered request");
+    assert(granted[0] == 0 && "hand trigger granted the lock");
+    assert(granted[1] == (ROUNDS + 1) / 3 && "grant lost to a later hand trigger");
+    std::cerr << "hand_trigger_vs_grant: ok (" << granted[2] << " of " << ROUNDS / 3
+              << " races granted)\n";
+}
+
+// TEST: a guard is awaited again while a second thread drops the last other
+// copy of its `guard.lock()` event and a third unlocks the mutex. (This is
+// outside the contract: a guard and the events its `lock()` returns belong
+// to one thread.) The mutex might take the request for abandoned; the await
+// must finish anyway, with or without the lock, rather than wait on a
+// request the mutex has discarded.
+void test_reawait_vs_drop_vs_unlock() {
+    constexpr int ROUNDS = 50000;
+    cot::mutex m;
+    std::atomic<int> round{-1}, handed{-1}, dropped{-1}, unlocked{-1}, finished{-1};
+    cot::event slot;                // the copy that the dropper thread drops
+    int stuck = 0;
+    std::thread waiter([&] {
+        for (int r = 0; r != ROUNDS; ++r) {
+            while (round.load(std::memory_order_acquire) != r) {
+            }
+            cot::unique_lock g(m, std::defer_lock);
+            slot = g.lock();        // in line: main holds the mutex
+            handed.store(r, std::memory_order_release);
+            auto reawait = [&]() -> cot::task<> {
+                g = co_await std::move(g);
+            };
+            auto t = reawait();     // races with the drop and the unlock
+            while (dropped.load(std::memory_order_acquire) != r
+                   || unlocked.load(std::memory_order_acquire) != r) {
+                cot::poll();
+            }
+            // the drop and the unlock are done; allow 1s for the wakeup
+            auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+            while (!t.done() && std::chrono::steady_clock::now() < deadline) {
+                cot::poll();
+            }
+            stuck += !t.done();
+            t = cot::task<>();      // a stuck await holds `g`: let go of it
+            if (g.owns_lock()) {
+                g.unlock();
+            }
+            finished.store(r, std::memory_order_release);
+        }
+    });
+    std::thread dropper([&] {
+        for (int r = 0; r != ROUNDS; ++r) {
+            while (handed.load(std::memory_order_acquire) != r) {
+            }
+            slot = cot::event();
+            dropped.store(r, std::memory_order_release);
+        }
+    });
+    for (int r = 0; r != ROUNDS; ++r) {
+        bool locked = m.try_lock();
+        assert(locked);
+        round.store(r, std::memory_order_release);
+        while (handed.load(std::memory_order_acquire) != r) {
+        }
+        m.unlock();
+        unlocked.store(r, std::memory_order_release);
+        while (finished.load(std::memory_order_acquire) != r) {
+        }
+    }
+    waiter.join();
+    dropper.join();
+    assert(stuck == 0 && "await left waiting on a request the mutex discarded");
+    std::cerr << "reawait_vs_drop_vs_unlock: ok\n";
+}
+
+// TEST: `cot::attempt` on a mutex gives up (its event triggers) while another
+// thread unlocks the mutex. The attempt gets the mutex or not, but the mutex
+// is never left held by nobody. Rounds alternate which thread moves first.
+void test_attempt_vs_grant() {
+    constexpr int ROUNDS = 100000;
+    cot::mutex m;
+    std::atomic<int> round{-1}, pending{-1}, go{-1}, gave_up{-1}, finished{-1};
+    std::thread waiter([&] {
+        auto attempter = [&](bool shared, cot::event ev) -> cot::task<> {
+            if (shared) {
+                cot::shared_lock g = co_await cot::attempt(m.lock_shared(), ev);
+            } else {
+                cot::unique_lock g = co_await cot::attempt(m, ev);
+            }
+        };
+        for (int r = 0; r != ROUNDS; ++r) {
+            while (round.load(std::memory_order_acquire) != r) {
+            }
+            cot::event ev;
+            auto t = attempter(r % 2, ev);  // waits: main holds the mutex
+            pending.store(r, std::memory_order_release);
+            if (r % 4 < 2) {
+                while (go.load(std::memory_order_acquire) != r) {
+                }
+            }
+            ev.trigger();                   // give up; races with the grant
+            gave_up.store(r, std::memory_order_release);
+            while (!t.done()) {
+                cot::loop();
+            }
+            finished.store(r, std::memory_order_release);
+        }
+    });
+    int leaked = 0;
+    for (int r = 0; r != ROUNDS; ++r) {
+        bool locked = m.try_lock();
+        assert(locked);
+        round.store(r, std::memory_order_release);
+        while (pending.load(std::memory_order_acquire) != r) {
+        }
+        if (r % 4 >= 2) {
+            while (gave_up.load(std::memory_order_acquire) != r) {
+            }
+        }
+        go.store(r, std::memory_order_release);
+        m.unlock();                     // races with the attempt giving up
+        while (finished.load(std::memory_order_acquire) != r) {
+        }
+        if (m.try_lock()) {
+            m.unlock();
+        } else {
+            ++leaked;                   // held by nobody
+            r % 2 ? m.unlock_shared() : m.unlock();
+        }
+    }
+    waiter.join();
+    assert(leaked == 0 && "mutex left held after an attempt gave up");
+    std::cerr << "attempt_vs_grant: ok\n";
 }
 
 // TEST: two threads dropping the last two references to an fd at the same
@@ -1370,6 +1700,12 @@ int main(int argc, char* argv[]) {
     run("user_flags_vs_lock", test_user_flags_vs_lock);
     run("fd_deref_race", test_fd_deref_race);
     run("lock_drop_vs_grant", test_lock_drop_vs_grant);
+    run("waiter_destroy_vs_grant", test_waiter_destroy_vs_grant);
+    run("guard_attempt_drop_vs_grant", test_guard_attempt_drop_vs_grant);
+    run("attempt_vs_grant", test_attempt_vs_grant);
+    run("lock_event_vs_unlock", test_lock_event_vs_unlock);
+    run("hand_trigger_vs_grant", test_hand_trigger_vs_grant);
+    run("reawait_vs_drop_vs_unlock", test_reawait_vs_drop_vs_unlock);
     run("cross_thread_any", test_cross_thread_any);
     run("cross_thread_multi", test_cross_thread_multi);
     run("independent_drivers", test_independent_drivers);

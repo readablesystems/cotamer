@@ -233,6 +233,30 @@ cot::task<> bench_await_suspended_100() {
     }
 }
 
+// Benchmark: lock and unlock an uncontended mutex 100 times.
+cot::task<> bench_mutex_uncontended_100() {
+    cot::mutex m;
+    for (int i = 0; i < 100; ++i) {
+        cot::unique_lock guard(co_await m.lock());
+    }
+}
+
+// Benchmark: two coroutines pass a mutex back and forth, 100 locks in all.
+// Each holds the mutex across a suspension, so every lock request waits.
+cot::task<> bench_mutex_contended_100() {
+    cot::mutex m;
+    auto worker = [&]() -> cot::task<> {
+        for (int i = 0; i < 50; ++i) {
+            cot::unique_lock guard(co_await m.lock());
+            co_await cot::asap();
+        }
+    };
+    auto a = worker();
+    auto b = worker();
+    co_await a;
+    co_await b;
+}
+
 // --- Main ---
 
 int main(int argc, char* argv[]) {
@@ -258,6 +282,8 @@ int main(int argc, char* argv[]) {
     RUN_BENCH(race_task_vs_event);
     RUN_BENCH(await_immediate_100);
     RUN_BENCH(await_suspended_100);
+    RUN_BENCH(mutex_uncontended_100);
+    RUN_BENCH(mutex_contended_100);
 
     // Several threads copy and drop handles to one triggered event: `plain`
     // is an ordinary event and `quorum` is an `any()`.

@@ -99,7 +99,7 @@ cot::task<> test_tcp_echo() {
         message_stream readbuf(cfd, message_stream::receiver);
         message_stream writebuf(cfd, message_stream::sender);
         auto frame = co_await readbuf.recv();
-        writebuf.send(frame);
+        co_await writebuf.send(frame);
         co_await writebuf.drained();
     };
     server().detach();
@@ -113,7 +113,7 @@ cot::task<> test_tcp_echo() {
         message_stream readbuf(cfd, message_stream::receiver);
         message_stream writebuf(cfd, message_stream::sender);
         std::string msg("echo test message");
-        writebuf.send(msg);
+        co_await writebuf.send(msg);
         auto reply = co_await readbuf.recv();
         assert(reply == msg);
         std::cerr << "tcp_echo: ok\n";
@@ -137,7 +137,7 @@ cot::task<> test_tcp_multi_frame() {
         }
         message_stream writebuf(cfd, message_stream::sender);
         for (int i = 2; i >= 0; --i) {
-            writebuf.send(frames[i]);
+            co_await writebuf.send(frames[i]);
         }
         co_await writebuf.drained();
     };
@@ -150,7 +150,7 @@ cot::task<> test_tcp_multi_frame() {
         message_stream writebuf(cfd, message_stream::sender);
         const char* msgs[] = {"first", "second", "third"};
         for (int i = 0; i < 3; ++i) {
-            writebuf.send(msgs[i]);
+            co_await writebuf.send(msgs[i]);
         }
         // Should receive in reverse order
         message_stream readbuf(cfd, message_stream::receiver);
@@ -1644,8 +1644,20 @@ cot::task<> test_closed_fd_ready() {
         assert(rev.triggered() && rev.user_flags() == int(cot::fdevent::read));
         assert(wev.triggered() && wev.user_flags() == int(cot::fdevent::write));
         assert(cev.triggered() && cev.user_flags() == int(cot::fdevent::close));
+        // a file event's flags belong to the library
+        bool denied = false;
+        try {
+            rev.set_user_flags(0);
+        } catch (const std::system_error& e) {
+            denied = e.code() == std::errc::operation_not_permitted;
+        }
+        assert(denied && rev.user_flags() == int(cot::fdevent::read));
         co_await cot::any(rev, cot::after(1s));
-        assert(!cot::file_event(*f, cot::fdevent::none).triggered());
+        // a file event can still be triggered by hand
+        cot::event nev = cot::file_event(*f, cot::fdevent::none);
+        assert(!nev.triggered());
+        nev.trigger();
+        assert(nev.triggered() && nev.user_flags() == 0);
     }
     std::cerr << "closed_fd_ready: ok\n";
 }

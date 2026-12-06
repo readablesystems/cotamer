@@ -29,12 +29,25 @@ constexpr uint32_t ef_empty = 4;          // has no listeners
 constexpr uint32_t ef_empty_members = 8;  // has no members
 constexpr uint32_t ef_triggered = 16;     // has been triggered
 constexpr uint32_t ef_want_interest = 32; // transitive quorum member has interest{}
-constexpr uint32_t ef_user = 64;          // first user flag
+constexpr uint32_t efk_user = 0;          // kind: user flags belong to the user
+constexpr uint32_t efk_mutex = 64;        // kind: mutex request; see ef_mutex_*
+constexpr uint32_t efk_fd = 128;          // kind: file event; flags hold ready fdevents
+constexpr uint32_t efm_kind = 0xC0;       // mask of kinds (fixed at construction)
+constexpr uint32_t ef_user = 256;         // first user flag
 constexpr uint32_t ef_nuser = 4;          // number of user flags
-constexpr uint32_t efm_user = 0x3C0;      // mask of user flags
-constexpr uint32_t efs_user = 6;          // shift to first user flag
-constexpr uint32_t ef_interest = 1024;    // this quorum has 1 interest{}
+constexpr uint32_t efm_user = 0xF00;      // mask of user flags
+constexpr uint32_t efs_user = 8;          // shift to first user flag
+constexpr uint32_t ef_interest = 65536;   // this quorum has 1 interest{}
                                           // (added once per interest{}; must be largest flag)
+
+// event_body user flags for mutex requests (kind efk_mutex). A request that
+// is triggered but not granted is dead: its guard let go of it, or it was
+// triggered by hand.
+constexpr uint32_t ef_mutex_shared = ef_user;         // wants shared access
+constexpr uint32_t ef_mutex_droppable = ef_user << 1; // abandoned once only the mutex
+                                                      // and its guard refer to it
+constexpr uint32_t ef_mutex_granted = ef_user << 2;   // the mutex triggered it: its guard
+                                                      // owns the lock
 
 // exception thrown during driver::clearing()
 struct clearing_exception {};
@@ -244,8 +257,8 @@ struct task_promise_base {
     // - Handle `co_await E` for different `E` types:
     task_event_awaiter await_transform(event ev);
     template <bool shared>
-    task_mutex_event_awaiter<shared> await_transform(mutex_event<shared> ev);
-    task_mutex_event_awaiter<false> await_transform(mutex&);
+    task_mutex_guard_awaiter<shared> await_transform(mutex_guard<shared> guard);
+    inline task_mutex_guard_awaiter<false> await_transform(mutex&);
     inline task_event_awaiter await_transform(interest);
     inline interest_event_awaiter await_transform(interest_event);
     inline task_resolution_awaiter await_transform(struct resolve);
@@ -406,7 +419,7 @@ struct describe_task_awaiter {
 
 
 // make_event: converts combinator arguments into events. Accepts events
-// (and types convertible to event), mutex_events, and `interest{}`.
+// (and types convertible to event) and `interest{}`.
 
 template <typename T>
 inline constexpr bool always_false_v = false;
@@ -415,9 +428,8 @@ template <typename T>
 requires (!std::is_convertible_v<T&&, event>)
 inline event make_event(T&&) {
     static_assert(always_false_v<T>,
-                  "any(), all(), and attempt() take events, mutex_events, "
-                  "or interest{}; to wait for a task, use first(), race(), "
-                  "or attempt(task, ...)");
+                  "any(), all(), and attempt() take events or interest{}; "
+                  "to wait for a task, use first(), race(), or attempt(task, ...)");
     return event();
 }
 
@@ -433,16 +445,6 @@ inline event&& make_event(event&& ev) {
     return std::move(ev);
 }
 
-template <bool shared>
-inline event make_event(mutex_event<shared>& ev) {
-    return event(ev.handle());
-}
-
-template <bool shared>
-inline event make_event(mutex_event<shared>&& ev) {
-    return event(std::move(ev.handle()));
-}
-
 inline event make_event(interest);
 
 
@@ -451,17 +453,23 @@ inline event make_event(interest);
 //    event_handle smart pointers. Each event_body has a list of *listeners*
 //    (coroutines or quorum bodies) that are notified when the event triggers.
 //
-//    Event bodies can be accessed concurrently from multiple threads. The lock
-//    is a bit in `flags_`. Difficulties arise with quorum events (coroutines
-//    are naturally linear). Sometimes a member of a quorum event needs to lock
-//    its quorum, and sometimes a quorum needs to lock its members; deadlock is
-//    avoided because when a quorum locks its members, it gives up trying as
-//    soon as member becomes triggered. Logic in trigger_unlock() and around
-//    reference counts ensures everything works out.
+//    Event bodies can be accessed concurrently from multiple threads, and are
+//    protected by a lock bit  in `flags_`. Difficulties arise with quorum
+//    events: sometimes a member of a quorum event needs to lock its quorum, and
+//    sometimes a quorum needs to lock its members. Deadlock is avoided because
+//    when a quorum locks its members, it gives up trying as soon as member
+//    becomes triggered. Logic in trigger_unlock() and around reference counts
+//    ensures everything works out.
 
 struct event_body {
-    inline event_body()    { COTAMER_STAT_INCR(events_allocated); }
-    inline ~event_body()   { COTAMER_STAT_INCR(events_destroyed); }
+    inline event_body(uint32_t f = ef_empty)
+        : flags_(f) {
+        assert(f & ef_empty);
+        COTAMER_STAT_INCR(events_allocated);
+    }
+    inline ~event_body() {
+        COTAMER_STAT_INCR(events_destroyed);
+    }
     event_body(const event_body&) = delete;
     event_body(event_body&&) = delete;
     event_body& operator=(const event_body&) = delete;
@@ -475,8 +483,8 @@ struct event_body {
         return flags_.load(std::memory_order_relaxed);
     }
 
-    void set_user_flags(uint32_t userf) {
-        assert((userf & ~efm_user) == 0);
+    void set_flags(uint32_t kind, uint32_t userf) {
+        assert(kind == (relaxed_flags() & efm_kind) && !(userf & ~efm_user));
         while (true) {
             // wait for any lock holder, whose unlock() would overwrite us
             uint32_t flags = relaxed_flags();
@@ -610,8 +618,7 @@ struct quorum_event_body : event_body {
     static constexpr uint32_t ef_initial = ef_quorum | ef_empty | ef_empty_members;
 
     quorum_event_body(size_t quorum)
-        : quorum_(quorum) {
-        flags_.store(ef_initial | ef_lock, std::memory_order_release);
+        : event_body(ef_initial | ef_lock), quorum_(quorum) {
     }
 
     template<typename... Es>
@@ -1037,24 +1044,20 @@ inline void quorum_event_body::fix_want_interest(event_handle& ievent) {
 }
 
 
-// task_mutex_event_awaiter<shared>
-//    Awaiter for `co_await mutex_event` inside a task.
+// task_mutex_guard_awaiter<shared>
+//    Awaiter for `co_await` on a lock guard, as in `co_await mutex.lock()`.
+//    Holds the guard while the coroutine waits and returns it on resumption.
 
 template <bool shared>
-struct task_mutex_event_awaiter : public task_event_awaiter {
+struct task_mutex_guard_awaiter : public task_event_awaiter {
     using parent = task_event_awaiter;
-    mutex* m_;
+    mutex_guard<shared> guard_;
 
-    locked_mutex_t<shared> await_resume() {
+    mutex_guard<shared> await_resume() {
         parent::await_resume();
-        return locked_mutex_t<shared>{m_};
+        return std::move(guard_);
     }
 };
-
-template <bool shared>
-inline task_mutex_event_awaiter<shared> task_promise_base::await_transform(mutex_event<shared> ev) {
-    return task_mutex_event_awaiter<shared>{{std::move(ev).handle(), nullptr}, ev.mutex()};
-}
 
 
 // task_promise_base methods
@@ -1189,8 +1192,12 @@ inline int event::user_flags() const noexcept {
 }
 
 inline void event::set_user_flags(int flags) {
-    assert(ep_);
-    ep_->set_user_flags(flags << detail::efs_user);
+    if (!ep_
+        || (ep_->relaxed_flags() & detail::efm_kind) != detail::efk_user
+        || (flags & ~(detail::efm_user >> detail::efs_user))) {
+        throw std::system_error(std::make_error_code(std::errc::operation_not_permitted));
+    }
+    ep_->set_flags(detail::efk_user, flags << detail::efs_user);
 }
 
 inline bool event::trigger() {
@@ -1824,15 +1831,32 @@ task<std::optional<task_attempt_type_t<T>>> attempt(T&& t, Es&&... es) {
     }
 }
 
+// attempt(lock, e...)
+//    Waits for a mutex until one of the `e` arguments triggers. The returned
+//    guard owns the mutex if it was acquired first; otherwise the guard has
+//    given up its place in line. The guard is held by value in the coroutine,
+//    so destroying the task gives up the request or the lock.
+
+namespace detail {
 template <bool shared, typename... Es>
-task<std::optional<locked_mutex_t<shared>>> attempt(mutex_event<shared> e, Es&&... es) {
-    if (!e.triggered()) {
-        co_await any(event(e.handle()), std::forward<Es>(es)...);
+task<mutex_guard<shared>> attempt_lock(mutex_guard<shared> guard, Es&&... es) {
+    event request = guard.lock_request(false);
+    if (!request.triggered()) {
+        co_await any(std::move(request), std::forward<Es>(es)...);
     }
-    if (!e.triggered()) {
-        co_return std::nullopt;
-    }
-    co_return locked_mutex_t<shared>{e.mutex()};
+    guard.abandon();
+    co_return std::move(guard);
+}
+}
+
+template <bool shared, typename... Es>
+inline task<mutex_guard<shared>> attempt(mutex_guard<shared>&& guard, Es&&... es) {
+    return detail::attempt_lock(std::move(guard), std::forward<Es>(es)...);
+}
+
+template <typename... Es>
+inline task<unique_lock> attempt(mutex& m, Es&&... es) {
+    return detail::attempt_lock(m.lock(), std::forward<Es>(es)...);
 }
 
 
@@ -1877,7 +1901,7 @@ task<common_task_value_type_t<Ts...>> race(Ts&&... ts) {
 //    to complete. Returns `std::variant<T...>`. `first()` with no arguments
 //    never completes.
 
-[[nodiscard]] inline task<> first() {
+inline task<> first() {
     co_await event(); // never resumes
     throw cotamer_error(cotamer_errc::unreachable);
 }
@@ -1997,7 +2021,7 @@ inline event_handle fd_event_set::pop_watch_list_event(unsigned& wix, fdevent ma
     wr.wlink = free_wlink_;
     free_wlink_ = in_wix;
     if (wr.ev && mask != fdevent::none) {
-        wr.ev->set_user_flags(int(mask) << efs_user);
+        wr.ev->set_flags(efk_fd, int(mask) << efs_user);
     }
     return std::exchange(wr.ev, nullptr);
 }
@@ -2140,80 +2164,69 @@ inline void fd::close() {
 // mutex functions
 
 template <bool shared>
-inline mutex_event<shared>::mutex_event(mutex_type* m)
-    : m_(m) {
+inline mutex_guard<shared> mutex::lock_p() {
+    return mutex_guard<shared>(*this, lock_impl(shared, false));
 }
 
 template <bool shared>
-inline bool mutex_event<shared>::triggered() const noexcept {
-    return !ep_ || ep_->triggered();
+inline bool mutex::try_lock_p() {
+    latch_type expected, desired;
+    if constexpr (shared) {
+        expected = latch_.load(std::memory_order_relaxed);
+        if (expected & (mf_latch | mfm_next | mf_lock_excl)) {
+            return false;
+        }
+        desired = expected + mf_lock_shared;
+    } else {
+        expected = 0;
+        desired = mf_lock_excl;
+    }
+    return latch_.compare_exchange_strong(expected, desired, std::memory_order_acquire, std::memory_order_relaxed);
 }
 
 template <bool shared>
-inline auto mutex_event<shared>::mutex() const noexcept -> mutex_type* {
-    return m_;
+inline void mutex::unlock_p() {
+    latch_type l = latch_.load(std::memory_order_relaxed);
+    if constexpr (shared) {
+        // Fast-path unlock: not latched, no shared waiter, and either no
+        // exclusive waiter or the shared lock is still held.
+        if (!(l & (mf_latch | mf_next_shared))
+            && (!(l & mf_next_excl) || l >= 2 * mf_lock_shared)
+            && latch_.compare_exchange_strong(l, l - mf_lock_shared, std::memory_order_release, std::memory_order_relaxed)) {
+            return;
+        }
+    } else {
+        // Fast-path unlock: not latched, no waiter.
+        if (!(l & (mf_latch | mfm_next))
+            && latch_.compare_exchange_strong(l, l - mf_lock_excl, std::memory_order_release, std::memory_order_relaxed)) {
+            return;
+        }
+    }
+    unlock_impl(shared);
 }
 
-template <bool shared>
-inline const detail::event_handle& mutex_event<shared>::handle() const& noexcept {
-    return ep_;
-}
-
-template <bool shared>
-inline detail::event_handle&& mutex_event<shared>::handle() && noexcept {
-    return std::move(ep_);
-}
-
-
-inline mutex_event<false> mutex::lock() {
-    mutex_event<false> me(this);
-    lock_impl(false, me.ep_);
-    return me;
+inline unique_lock mutex::lock() {
+    return lock_p<false>();
 }
 
 inline bool mutex::try_lock() {
-    latch_type l = 0;
-    return latch_.compare_exchange_strong(l, mf_lock_excl, std::memory_order_acquire, std::memory_order_relaxed);
+    return try_lock_p<false>();
 }
 
 inline void mutex::unlock() {
-    unsigned l = latch_.load(std::memory_order_relaxed);
-    // Fast-path unlock: not latched, no waiter.
-    if (!(l & (mf_latch | mfm_next))
-        && latch_.compare_exchange_strong(l, l - mf_lock_excl, std::memory_order_release, std::memory_order_relaxed)) {
-        return;
-    }
-    unlock_impl(false);
+    return unlock_p<false>();
 }
 
-inline mutex_event<true> mutex::lock_shared() {
-    mutex_event<true> me(this);
-    lock_impl(true, me.ep_);
-    return me;
+inline shared_lock mutex::lock_shared() {
+    return lock_p<true>();
 }
 
 inline bool mutex::try_lock_shared() {
-    latch_type l = latch_.load(std::memory_order_relaxed);
-    if (l & (mf_latch | mfm_next | mf_lock_excl)) {
-        return false;
-    }
-    return latch_.compare_exchange_strong(l, l + mf_lock_shared, std::memory_order_acquire, std::memory_order_relaxed);
+    return try_lock_p<true>();
 }
 
 inline void mutex::unlock_shared() {
-    unsigned l = latch_.load(std::memory_order_relaxed);
-    // Fast-path unlock: not latched, no shared waiter, and either no
-    // exclusive waiter or the shared lock is still held.
-    if (!(l & (mf_latch | mf_next_shared))
-        && (!(l & mf_next_excl) || l >= 2 * mf_lock_shared)
-        && latch_.compare_exchange_strong(l, l - mf_lock_shared, std::memory_order_release, std::memory_order_relaxed)) {
-        return;
-    }
-    unlock_impl(true);
-}
-
-inline bool mutex::waiter_shared(const detail::event_handle& eh) const noexcept {
-    return eh.get()->relaxed_flags() & detail::ef_user;
+    return unlock_p<true>();
 }
 
 inline auto mutex::latch() -> latch_type {
@@ -2229,45 +2242,54 @@ inline auto mutex::latch() -> latch_type {
 
 inline void mutex::unlatch(latch_type l) {
     if (!waiters_.empty()) {
-        l += waiter_shared(waiters_.front()) ? mf_next_shared : mf_next_excl;
+        bool fws = waiters_.front()->relaxed_flags() & detail::ef_mutex_shared;
+        l += fws ? mf_next_shared : mf_next_excl;
     }
     latch_.store(l, std::memory_order_release);
 }
 
 
-inline unique_lock::unique_lock(locked_mutex_t<false> t) noexcept
-    : m_(t.m), pending_(1) {
+template <bool shared>
+inline mutex_guard<shared>::mutex_guard(mutex_type& m, uintptr_t pending) noexcept
+    : m_(&m), pending_(pending) {
 }
 
-inline unique_lock::unique_lock(mutex_type& m, std::defer_lock_t) noexcept
+template <bool shared>
+inline mutex_guard<shared>::mutex_guard(mutex_type& m, std::defer_lock_t) noexcept
     : m_(&m), pending_(0) {
 }
 
-inline unique_lock::unique_lock(mutex_type& m, std::try_to_lock_t) noexcept
-    : m_(&m), pending_(m.try_lock() ? 1 : 0) {
+template <bool shared>
+inline mutex_guard<shared>::mutex_guard(mutex_type& m, std::try_to_lock_t) noexcept
+    : m_(&m), pending_(m.try_lock_p<shared>() ? 1 : 0) {
 }
 
-inline unique_lock::unique_lock(mutex_type& m, std::adopt_lock_t) noexcept
+template <bool shared>
+inline mutex_guard<shared>::mutex_guard(mutex_type& m, std::adopt_lock_t) noexcept
     : m_(&m), pending_(1) {
 }
 
-inline unique_lock::unique_lock(unique_lock&& x) noexcept
+template <bool shared>
+inline mutex_guard<shared>::mutex_guard(mutex_guard&& x) noexcept
     : m_(std::exchange(x.m_, nullptr)), pending_(std::exchange(x.pending_, 0)) {
 }
 
-inline unique_lock::~unique_lock() {
+template <bool shared>
+inline mutex_guard<shared>::~mutex_guard() {
     reset();
 }
 
 // Unlock if owned and drop any pending request.
-inline void unique_lock::reset() noexcept {
-    if (m_ && m_->drop_request(pending_)) {
-        m_->unlock();
+template <bool shared>
+inline void mutex_guard<shared>::reset() noexcept {
+    if (m_) {
+        m_->drop_request(pending_, shared);
     }
     pending_ = 0;
 }
 
-inline unique_lock& unique_lock::operator=(unique_lock&& x) noexcept {
+template <bool shared>
+inline mutex_guard<shared>& mutex_guard<shared>::operator=(mutex_guard<shared>&& x) noexcept {
     if (&x != this) {
         reset();
         m_ = std::exchange(x.m_, nullptr);
@@ -2276,166 +2298,124 @@ inline unique_lock& unique_lock::operator=(unique_lock&& x) noexcept {
     return *this;
 }
 
-inline void unique_lock::swap(unique_lock& x) noexcept {
+template <bool shared>
+inline void mutex_guard<shared>::swap(mutex_guard<shared>& x) noexcept {
     if (&x != this) {
         std::swap(m_, x.m_);
         std::swap(pending_, x.pending_);
     }
 }
 
-inline bool unique_lock::owns_lock() const noexcept {
-    return pending_ == 1
-        || (pending_ > 1
-            && reinterpret_cast<detail::event_body*>(pending_)->triggered());
+// Bring `pending_` up to date. A request that the mutex granted becomes
+// plain ownership. A request becomes nothing if it was triggered by hand,
+// which grants nothing, or if it is droppable and every copy of the event
+// that `lock()` returned is gone. (`const` because `owns_lock()` is; a guard
+// is not meant to be shared between threads.)
+template <bool shared>
+inline void mutex_guard<shared>::resolve() const noexcept {
+    if (pending_ > 1) {
+        auto eb = reinterpret_cast<detail::event_body*>(pending_);
+        auto ef = eb->relaxed_flags();
+        if (ef & detail::ef_mutex_granted) {
+            detail::event_handle{eb};
+            pending_ = 1;
+        } else if ((ef & detail::ef_triggered)
+                   || ((ef & detail::ef_mutex_droppable)
+                       && eb->refcount_.load(std::memory_order_relaxed) <= 2)) {
+            pending_ = m_->drop_request(pending_, -1);
+        }
+    }
 }
 
-inline mutex_event<false> unique_lock::lock() {
-    if (!m_) {
-        throw std::system_error(std::make_error_code(std::errc::operation_not_permitted));
-    } else if (pending_) {
-        throw std::system_error(std::make_error_code(std::errc::resource_deadlock_would_occur));
+// Give up a request that has not been granted. If the grant got there first,
+// the guard owns the lock.
+template <bool shared>
+inline void mutex_guard<shared>::abandon() noexcept {
+    if (pending_ > 1) {
+        pending_ = m_->drop_request(pending_, -1);
     }
-    auto me = m_->lock();
-    if (me.triggered()) {
-        pending_ = 1;
-    } else {
-        auto eb = me.handle().get();
-        eb->ref();
-        pending_ = reinterpret_cast<uintptr_t>(eb);
-    }
-    return me;
 }
 
-inline bool unique_lock::try_lock() {
+template <bool shared>
+inline bool mutex_guard<shared>::owns_lock() const noexcept {
+    resolve();
+    return pending_ == 1;
+}
+
+// Return the request to wait for, which is empty if the guard owns the lock.
+// A guard that is neither in line nor owns the lock gets in line, with a
+// droppable request if `droppable`. A droppable request is the guard’s
+// to start: asking for one when the guard is already in line or owns the lock
+// is an error.
+template <bool shared>
+inline detail::event_handle mutex_guard<shared>::lock_request(bool droppable) {
     if (!m_) {
         throw std::system_error(std::make_error_code(std::errc::operation_not_permitted));
-    } else if (pending_) {
+    }
+    resolve();
+    if (!pending_) {
+        pending_ = m_->lock_impl(shared, droppable);
+        if (droppable && pending_ > 1) {
+            // `lock_impl` has counted this reference
+            return detail::event_handle{reinterpret_cast<detail::event_body*>(pending_)};
+        }
+    } else if (droppable) {
         throw std::system_error(std::make_error_code(std::errc::resource_deadlock_would_occur));
     }
-    pending_ = m_->try_lock() ? 1 : 0;
+    if (pending_ == 1) {
+        return {};
+    }
+    auto eb = reinterpret_cast<detail::event_body*>(pending_);
+    eb->ref();
+    return detail::event_handle{eb};
+}
+
+template <bool shared>
+inline event mutex_guard<shared>::lock() {
+    return lock_request(true);
+}
+
+template <bool shared>
+inline bool mutex_guard<shared>::try_lock() {
+    if (!m_) {
+        throw std::system_error(std::make_error_code(std::errc::operation_not_permitted));
+    }
+    resolve();
+    if (pending_) {
+        throw std::system_error(std::make_error_code(std::errc::resource_deadlock_would_occur));
+    }
+    pending_ = m_->try_lock_p<shared>() ? 1 : 0;
     return pending_ != 0;
 }
 
-inline void unique_lock::unlock() {
+template <bool shared>
+inline void mutex_guard<shared>::unlock() {
     if (!owns_lock()) {
         throw std::system_error(std::make_error_code(std::errc::operation_not_permitted));
     }
     reset();
 }
 
-// Give up the mutex without unlocking. A still-pending request is dropped;
-// unless someone else is awaiting it, the mutex will skip it.
-inline auto unique_lock::release() noexcept -> mutex_type* {
+// Give up the mutex without unlocking. A still-pending request is dropped:
+// its event triggers without a grant.
+template <bool shared>
+inline auto mutex_guard<shared>::release() noexcept -> mutex_type* {
     if (m_) {
         // if the request was granted, the caller now holds the mutex
-        m_->drop_request(pending_);
+        m_->drop_request(pending_, -1);
     }
     pending_ = 0;
     return std::exchange(m_, nullptr);
 }
 
-
-inline shared_lock::shared_lock(locked_mutex_t<true> t) noexcept
-    : m_(t.m), pending_(1) {
-}
-
-inline shared_lock::shared_lock(mutex_type& m, std::defer_lock_t) noexcept
-    : m_(&m), pending_(0) {
-}
-
-inline shared_lock::shared_lock(mutex_type& m, std::try_to_lock_t) noexcept
-    : m_(&m), pending_(m.try_lock_shared() ? 1 : 0) {
-}
-
-inline shared_lock::shared_lock(mutex_type& m, std::adopt_lock_t) noexcept
-    : m_(&m), pending_(1) {
-}
-
-inline shared_lock::shared_lock(shared_lock&& x) noexcept
-    : m_(std::exchange(x.m_, nullptr)), pending_(std::exchange(x.pending_, 0)) {
-}
-
-inline shared_lock::~shared_lock() {
-    reset();
-}
-
-// Unlock if owned and drop any pending request.
-inline void shared_lock::reset() noexcept {
-    if (m_ && m_->drop_request(pending_)) {
-        m_->unlock_shared();
-    }
-    pending_ = 0;
-}
-
-inline shared_lock& shared_lock::operator=(shared_lock&& x) noexcept {
-    if (&x != this) {
-        reset();
-        m_ = std::exchange(x.m_, nullptr);
-        pending_ = std::exchange(x.pending_, 0);
-    }
-    return *this;
-}
-
-inline void shared_lock::swap(shared_lock& x) noexcept {
-    if (&x != this) {
-        std::swap(m_, x.m_);
-        std::swap(pending_, x.pending_);
-    }
-}
-
-inline bool shared_lock::owns_lock() const noexcept {
-    return pending_ == 1
-        || (pending_ > 1
-            && reinterpret_cast<detail::event_body*>(pending_)->triggered());
-}
-
-inline mutex_event<true> shared_lock::lock() {
-    if (!m_) {
-        throw std::system_error(std::make_error_code(std::errc::operation_not_permitted));
-    } else if (pending_) {
-        throw std::system_error(std::make_error_code(std::errc::resource_deadlock_would_occur));
-    }
-    auto me = m_->lock_shared();
-    if (me.triggered()) {
-        pending_ = 1;
-    } else {
-        auto eb = me.handle().get();
-        eb->ref();
-        pending_ = reinterpret_cast<uintptr_t>(eb);
-    }
-    return me;
-}
-
-inline bool shared_lock::try_lock() {
-    if (!m_) {
-        throw std::system_error(std::make_error_code(std::errc::operation_not_permitted));
-    } else if (pending_) {
-        throw std::system_error(std::make_error_code(std::errc::resource_deadlock_would_occur));
-    }
-    pending_ = m_->try_lock_shared() ? 1 : 0;
-    return pending_ != 0;
-}
-
-inline void shared_lock::unlock() {
-    if (!owns_lock()) {
-        throw std::system_error(std::make_error_code(std::errc::operation_not_permitted));
-    }
-    reset();
-}
-
-// Give up the mutex without unlocking. A still-pending request is dropped;
-// unless someone else is awaiting it, the mutex will skip it.
-inline auto shared_lock::release() noexcept -> mutex_type* {
-    if (m_) {
-        // if the request was granted, the caller now holds the mutex
-        m_->drop_request(pending_);
-    }
-    pending_ = 0;
-    return std::exchange(m_, nullptr);
-}
 
 namespace detail {
-inline task_mutex_event_awaiter<false> task_promise_base::await_transform(mutex& m) {
+template <bool shared>
+inline task_mutex_guard_awaiter<shared> task_promise_base::await_transform(mutex_guard<shared> guard) {
+    return task_mutex_guard_awaiter<shared>{{guard.lock_request(false), nullptr}, std::move(guard)};
+}
+
+inline task_mutex_guard_awaiter<false> task_promise_base::await_transform(mutex& m) {
     return await_transform(m.lock());
 }
 }

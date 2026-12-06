@@ -332,12 +332,29 @@ inline bool mutex::allow(bool is_shared, latch_type l) const noexcept {
 inline auto mutex::notify_locked(latch_type l) -> latch_type {
     while (!waiters_.empty()) {
         auto& fw = waiters_.front();
-        if (!fw.empty()) {
-            bool fws = waiter_shared(fw);
+        auto ef = fw->relaxed_flags();
+        // Every request leaves the queue triggered, so nothing can be left
+        // waiting on one. A request that is already triggered is dead: its
+        // guard let go of it, or it was triggered by hand.
+        if (ef & detail::ef_triggered) {
+            // skip
+        } else if ((ef & detail::ef_mutex_droppable)
+                   && fw->refcount_.load(std::memory_order_relaxed) <= 2) {
+            // Abandoned: only `waiters_` and its guard refer to this
+            // droppable request, so every copy of the event `guard.lock()`
+            // returned is gone. Trigger it without a grant.
+            fw->trigger();
+        } else {
+            bool fws = !!(ef & detail::ef_mutex_shared);
             if (!allow(fws, l)) {
                 break;
             }
-            if (fw->trigger()) {
+            // Grant the lock: trigger the request and mark it granted in one
+            // step. Another trigger can get there first, by hand or from the
+            // request’s guard giving up; it grants nothing.
+            ef = fw->untriggered_lock();
+            if (!(ef & detail::ef_triggered)
+                && fw->trigger_unlock(ef | detail::ef_mutex_granted)) {
                 l += fws ? mf_lock_shared : mf_lock_excl;
             }
         }
@@ -346,52 +363,71 @@ inline auto mutex::notify_locked(latch_type l) -> latch_type {
     return l;
 }
 
-void mutex::lock_impl(bool is_shared, detail::event_handle& e) {
+uintptr_t mutex::lock_impl(bool shared, bool droppable) {
     latch_type l = latch();
-    l = notify_locked(l);
-    if (waiters_.empty() && allow(is_shared, l)) {
-        if (e) {
-            e->trigger();
-        }
-        l += is_shared ? mf_lock_shared : mf_lock_excl;
+    // usually nobody is waiting; keep that path short
+    if (!waiters_.empty()) {
+        l = notify_locked(l);
+    }
+    uintptr_t pending;
+    if (waiters_.empty() && allow(shared, l)) {
+        l += shared ? mf_lock_shared : mf_lock_excl;
+        pending = 1;
     } else {
-        if (!e) {
-            e = detail::event_handle(new detail::event_body);
-        }
-        if (is_shared) {
-            e->set_user_flags(detail::ef_user);
-        }
-        waiters_.push_back(e);
+        auto f = detail::ef_empty
+            | detail::efk_mutex
+            | (shared ? detail::ef_mutex_shared : 0)
+            | (droppable ? detail::ef_mutex_droppable : 0);
+        auto eb = new detail::event_body(f);
+        waiters_.push_back(detail::event_handle{eb});
+        // Count the reference in the returned `pending` and, for a droppable
+        // request, the one in the event the caller will hand out. That one
+        // must be counted before the latch is released, or `notify_locked`
+        // on another thread could take the request for abandoned.
+        eb->ref(droppable ? 2 : 1);
+        pending = reinterpret_cast<uintptr_t>(eb);
     }
     unlatch(l);
+    return pending;
 }
 
-void mutex::unlock_impl(bool is_shared) {
+void mutex::unlock_impl(bool shared) {
     latch_type l = latch();
-    l = notify_locked(l - (is_shared ? mf_lock_shared : mf_lock_excl));
+    l = notify_locked(l - (shared ? mf_lock_shared : mf_lock_excl));
     unlatch(l);
 }
 
-// Drop a lock’s request state (`unique_lock::pending_`/`shared_lock::pending_`:
-// 0, 1, or an `event_body*` the lock holds a reference to). Returns true if the
-// lock holds the mutex. A triggered request was granted and stays granted, so
-// needs no latch. Otherwise decide under the latch, where grants happen: a
-// grant either already triggered the request, or will find it abandoned
-// (unless someone else still awaits it).
-bool mutex::drop_request(uintptr_t pending) {
-    if (pending <= 1) {
-        return pending == 1;
+// Give up a guard’s claim on the mutex. `pending` is the guard’s `pending_`:
+// 0, 1, or an `event_body*` the guard holds a reference to, which this
+// function takes over. `shared` says what to do with a lock the guard holds:
+// unlock it in exclusive (0) or shared (1) mode, or keep it (-1). Returns
+// true iff the caller still holds the mutex.
+//
+// Triggering a request settles it. The mutex grants a request by triggering
+// it with `ef_mutex_granted` set, so the trigger here either finds the
+// request granted already, or gets there first: then the request is dead,
+// anyone still waiting on its event wakes, and the mutex will skip it. The
+// event’s own lock decides which, so the mutex’s latch is not needed for
+// that.
+bool mutex::drop_request(uintptr_t pending, int shared) {
+    if (pending > 1) {
+        detail::event_handle request{reinterpret_cast<detail::event_body*>(pending)};
+        request->trigger();
+        if (!(request->relaxed_flags() & detail::ef_mutex_granted)) {
+            // let the mutex move past the dead request
+            latch_type l = latch();
+            l = notify_locked(l);
+            unlatch(l);
+            return false;
+        }
+    } else if (pending == 0) {
+        return false;
     }
-    auto eb = reinterpret_cast<detail::event_body*>(pending);
-    if (eb->triggered()) {
-        detail::event_handle{eb};
+    if (shared < 0) {
         return true;
     }
-    latch_type l = latch();
-    bool granted = eb->triggered();
-    detail::event_handle{eb};
-    unlatch(l);
-    return granted;
+    shared > 0 ? unlock_p<true>() : unlock_p<false>();
+    return false;
 }
 
 

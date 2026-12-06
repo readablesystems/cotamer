@@ -338,11 +338,11 @@ signals.
 
 ## Mutual exclusion
 
-A logical operation like “write a message to a file descriptor” might require
-several system calls, with `co_await writable(f)` suspensions in between. If
-several coroutines share that file descriptor, another coroutine’s writes can
-interleave during those suspensions, corrupting both messages. This is a
-mutual exclusion problem.
+An operation like writing a message to a file descriptor might require several
+system calls and `co_await writable(f)` suspensions. Each suspension offers
+other coroutines a chance to run. If one of them accesses the same file
+descriptor to write a different message, the writes can interleave, corrupting
+both messages. This is a mutual exclusion problem.
 
 The `cotamer::mutex` synchronization object can be locked by one coroutine to
 obtain exclusive access. Any other coroutine that attempts to lock the mutex
@@ -352,25 +352,24 @@ coroutines on the same thread continue to run.
 
 Mutex functions are:
 
-| Function            | Description                                            |
-|:--------------------|:-------------------------------------------------------|
-| `cotamer::mutex m;` | construct mutex                                        |
-| `co_await m.lock()` | acquire exclusive access                               |
-| `co_await m`        | equivalent to `co_await m.lock()`                      |
-| `m.try_lock()`      | try to acquire exclusive access without suspending     |
-| `m.unlock()`        | release exclusive access                               |
+| Function                          | Description                                           |
+|:----------------------------------|:------------------------------------------------------|
+| `cotamer::mutex m;`               | construct mutex                                       |
+| `auto guard = co_await m.lock();` | acquire exclusive access via a `unique_lock` guard    |
+| `auto guard = co_await m;`        | shorthand, equivalent to `co_await m.lock()`          |
+| `m.try_lock()`                    | try to acquire exclusive access without suspending    |
+| `m.unlock()`                      | release exclusive access acquired by `m.try_lock()`   |
 
 Cotamer mutexes are thread-safe, so multiple threads can call `m.lock()`
 concurrently (only one thread will win). Lock attempts are serviced in FIFO
 order: if coroutine A calls `m.lock()` before coroutine B does, then A will
-always acquire access before B (unless A is destroyed before acquiring
-access).
+always acquire access before B (unless A gives up its place in line first).
 
-Since coroutines can be destroyed at any suspension point, explicitly calling
-`m.lock()` and `m.unlock()` risks abandoning a mutex in the locked state.
-Avoid this with `cotamer::unique_lock`, a guarded lock ownership class
-mirroring `std::unique_lock`. Pass the `unique_lock` constructor the ownership
-token returned by `co_await m` or `co_await m.lock()`. For instance:
+`co_await m.lock()` returns a `cotamer::unique_lock`, a guarded lock ownership
+class mirroring `std::unique_lock`. The guard owns the lock and unlocks the
+mutex when it is destroyed. (Safe, automatic unlocking patterns are especially
+important in coroutine code because coroutines can be destroyed at any
+suspension point whether or not they hold a lock.)
 
 ```cpp
 struct lockable_fd {
@@ -388,9 +387,17 @@ cot::task<> write_message(lockable_fd& lfd, std::string message) {
 }
 ```
 
-`cotamer::unique_lock` can also be explicitly locked or unlocked (with
-`co_await guard.lock()` and `guard.unlock()`), and supports the standard
-construction tags:
+Calling `m.lock()` without `co_await` also returns a `unique_lock` guard, but
+the guard might or might not be locked. If not, it is actively waiting for a
+lock that might be granted at any time. To suspend until the lock is acquired,
+write `guard = co_await std::move(guard)`.
+
+Note that a bare statement like `co_await m.lock();` *will not* lock the mutex,
+since the guard holding its ownership is immediately destroyed.
+
+Like `std::unique_lock`, `cotamer::unique_lock` supports `lock()`, `try_lock()`,
+and `unlock()` methods. (Its `lock()` method returns an event that should be
+waited for.) It also supports the standard construction tags.
 
 ```cpp
 cot::unique_lock guard(m, std::defer_lock);    // don’t lock yet
@@ -400,25 +407,46 @@ cot::unique_lock guard(m, std::try_to_lock);   // non-blocking attempt
 if (guard.owns_lock()) {
     // acquired; `if (guard)` would also work
 }
-
-co_await m.lock();
-cot::unique_lock guard(m, std::adopt_lock);    // take ownership of existing lock
 ```
 
-`unique_lock::lock()` attempts are safe to cancel, so `cot::first` or
-`cot::race` can add timeouts to them. For instance, here, if the timeout fires
-first, the lock attempt is safely removed from the mutex’s queue. (Using
-`m.lock()` in a race is inherently unsafe.)
+`guard.lock()` returns an *event*, not another guard. This event triggers when
+the guard is granted the mutex. (Hand-triggering or dropping the event gives up
+the lock attempt.)
+
+`cot::attempt`, `cot::first`, and `cot::race` can add timeouts and other forms
+of cancellation to lock attempts. When the first argument to `cot::attempt` is a
+mutex or `unique_lock`, the call returns a `unique_lock` that might or might not
+be locked, depending on whether the lock attempt or a cancellation event
+succeeds first.
 
 ```cpp
-cot::unique_lock guard(m, std::defer_lock);
-co_await cot::first(guard.lock(), cot::after(1s));
-if (guard.owns_lock()) {
+cot::unique_lock guard = co_await cot::attempt(m, cot::after(1s));
+if (guard) {
     // acquired within 1 second
 } else {
     // timed out — lock was not acquired
 }
 ```
+
+`cot::attempt` refuses lvalue `unique_lock`s, however: `cot::attempt(guard,
+...)` will not compile. For that case, either use `guard =
+cot::attempt(std::move(guard), ...)`, or use `cot::first` or `cot::race`
+instead:
+
+```cpp
+cot::unique_lock guard(m, std::defer_lock);
+co_await cot::first(guard.lock(), cot::after(1s));
+if (guard) {    // or, equivalently, `if (guard.owns_lock())`
+    // acquired within 1 second
+} else {
+    // timed out — lock was not acquired
+}
+```
+
+`cot::mutex` objects are thread-safe, but `cot::unique_lock` guards are not;
+cross-thread use requires separate synchronization. Calling `guard.lock()` or
+`guard.try_lock()` on a locked guard, or a guard that’s already waiting for a
+lock, is an error.
 
 ### Shared access
 
@@ -426,17 +454,21 @@ Most coroutine code only needs exclusive access, but `cotamer::mutex` also
 supports a shared lock mode modelling readers–writer locking. The shared lock
 mode uses `*_shared` mutex functions and the `cotamer::shared_lock` guard.
 
-| Function                   | Description                                     |
-|:---------------------------|:------------------------------------------------|
-| `co_await m.lock_shared()` | acquire shared access                           |
-| `m.try_lock_shared()`      | try to acquire shared access without suspending |
-| `m.unlock_shared()`        | release shared access                           |
+| Function                   | Description                                             |
+|:---------------------------|:--------------------------------------------------------|
+| `co_await m.lock_shared()` | acquire shared access; returns a `shared_lock` guard    |
+| `m.try_lock_shared()`      | try to acquire shared access without suspending         |
+| `m.unlock_shared()`        | release shared access acquired by `m.try_lock_shared()` |
 
 Mixtures of shared and exclusive lock requests are serviced in FIFO order. If
 `mutex m` is acquired in shared mode, but an exclusive lock attempt has already
 been enqueued, then another coroutine that calls `m.lock_shared()` will suspend
 until the exclusive lock attempt has been serviced. On the other hand, if no
 exclusive attempts are waiting, then `m.lock_shared()` will proceed right away.
+
+To add a timeout to a shared lock attempt, pass the result of `m.lock_shared()`
+to `cot::attempt`: `co_await cot::attempt(m.lock_shared(), cot::after(1s))`
+returns a `shared_lock` that might or might not own the mutex.
 
 
 ## HTTP

@@ -692,18 +692,16 @@ cot::task<> test_keepalive_triggered() {
 
 // TEST: Mutex: exclusive/shared ordering
 cot::task<> test_mutex_exclusive(cot::mutex& m, std::vector<int>& ops, int id) {
-    co_await m.lock();
+    cot::unique_lock guard(co_await m.lock());
     ops.push_back(id);
     co_await cot::after(1s);
     ops.push_back(-id);
-    m.unlock();
 }
 cot::task<> test_mutex_shared(cot::mutex& m, std::vector<int>& ops, int id) {
-    co_await m.lock_shared();
+    cot::shared_lock guard(co_await m.lock_shared());
     ops.push_back(id);
     co_await cot::after(1s);
     ops.push_back(-id);
-    m.unlock_shared();
 }
 cot::task<> test_mutex() {
     cot::mutex m;
@@ -720,51 +718,47 @@ cot::task<> test_mutex() {
     std::cerr << "mutex: ok\n";
 }
 
-// TEST: Mutex cancellation: attempt() cancels a pending lock, and the mutex
-//     still works for subsequent waiters. Tests that the cancelled waiter's
-//     event handle in waiters_ becomes empty() and gets cleaned up.
+// TEST: Mutex cancellation: a lock guard's lock attempt that loses a race
+//     with a timeout leaves the mutex's queue, and the mutex still works for
+//     subsequent waiters.
 cot::task<> test_mutex_cancellation() {
     cot::mutex m;
     std::vector<int> ops;
 
     // Task 1: hold exclusive lock for 2s
     auto task1 = [&]() -> cot::task<> {
-        co_await m.lock();
+        cot::unique_lock guard(co_await m.lock());
         ops.push_back(1);
         co_await cot::after(2s);
         ops.push_back(-1);
-        m.unlock();
     };
     task1().detach();
 
-    // Task 2: try to get shared lock, but cancel after 1s.
-    // The lock_impl coroutine is destroyed mid-wait, leaving an empty
-    // event handle in the waiters_ deque; it should be skipped, not
-    // obtaining the lock.
+    // Task 2: try to get shared lock, but give up after 1s. Its request
+    // should leave the queue, not obtain the lock.
     auto task2 = [&]() -> cot::task<> {
-        auto locked = co_await cot::attempt(m.lock_shared(), cot::after(1s));
-        assert(!locked && "lock_shared should not have succeeded");
+        cot::shared_lock guard(m, std::defer_lock);
+        co_await cot::first(guard.lock(), cot::after(1s));
+        assert(!guard.owns_lock() && "lock_shared should not have succeeded");
         ops.push_back(20);
     };
     task2().detach();
 
     // Task 3: exclusive lock, enqueues behind the (soon-to-be-cancelled) task 2
     auto task3 = [&]() -> cot::task<> {
-        co_await m.lock();
+        cot::unique_lock guard(co_await m.lock());
         ops.push_back(3);
         co_await cot::after(1s);
         ops.push_back(-3);
-        m.unlock();
     };
     task3().detach();
 
     // Task 4: shared lock, enqueues behind task 3
     auto task4 = [&]() -> cot::task<> {
-        co_await m.lock_shared();
+        cot::shared_lock guard(co_await m.lock_shared());
         ops.push_back(4);
         co_await cot::after(1s);
         ops.push_back(-4);
-        m.unlock_shared();
     };
     task4().detach();
 
@@ -773,10 +767,10 @@ cot::task<> test_mutex_cancellation() {
 
     // t=0:  task1 acquires exclusive lock, pushes 1
     // t=0:  tasks 2,3,4 enqueue as waiters: [shared(2), excl(3), shared(4)]
-    // t=1s: task2's attempt times out; lock_impl coroutine destroyed;
-    //       task2 resumes with nullopt, pushes 20
-    // t=2s: task1 pushes -1, unlocks; notify() cleans empty shared(2),
-    //       triggers excl(3); task3 pushes 3
+    // t=1s: task2's attempt times out and its request leaves the queue;
+    //       task2 pushes 20
+    // t=2s: task1 pushes -1, unlocks; notify() triggers excl(3); task3
+    //       pushes 3
     // t=3s: task3 pushes -3, unlocks; notify() triggers shared(4); task4 pushes 4
     // t=4s: task4 pushes -4, unlocks
     std::cerr << "mutex_cancellation ops:";
@@ -792,45 +786,48 @@ cot::task<> test_mutex_cancellation() {
 // TEST: Mutex cancellation with shared holder: T1 holds shared, T2 wants
 //     exclusive (cancelled), T3 wants shared. After T2 is cancelled and T1
 //     unlocks, T3 should be unblocked. Also tests a variant with two shared
-//     holders (T1a, T1b), where the first unlock_shared does NOT call notify()
-//     (because mf_waiter is set and count > 1), but the second does.
+//     holders (T1a, T1b), where the first unlock_shared does NOT call
+//     notify_locked() (an exclusive request is next and another shared lock
+//     remains), but the second does.
 cot::task<> test_mutex_cancel_excl_waiter() {
     cot::mutex m;
     std::vector<int> ops;
 
     // T1: hold shared for 2s
     auto t1 = [&]() -> cot::task<> {
-        co_await m.lock_shared();
+        cot::shared_lock guard(co_await m.lock_shared());
         ops.push_back(1);
         co_await cot::after(2s);
         ops.push_back(-1);
-        m.unlock_shared();
     };
     t1().detach();
 
     // T2: want exclusive, cancel after 1s
     auto t2 = [&]() -> cot::task<> {
-        auto locked = co_await cot::attempt(m.lock(), cot::after(1s));
-        assert(!locked && "exclusive lock should not have succeeded");
+        cot::unique_lock guard(m, std::defer_lock);
+        co_await cot::first(guard.lock(), cot::after(1s));
         ops.push_back(20);
+        // The guard is left alone, so the abandoned request stays queued
+        // until the mutex next looks at it.
+        co_await cot::after(10s);
+        assert(!guard.owns_lock() && "exclusive lock should not have succeeded");
     };
     t2().detach();
 
     // T3: want shared, enqueues behind T2
     auto t3 = [&]() -> cot::task<> {
-        co_await m.lock_shared();
+        cot::shared_lock guard(co_await m.lock_shared());
         ops.push_back(3);
         co_await cot::after(1s);
         ops.push_back(-3);
-        m.unlock_shared();
     };
     t3().detach();
 
     co_await cot::after(100s);
 
     // t=0:  T1 acquires shared, pushes 1. T2 enqueues exclusive. T3 enqueues shared.
-    // t=1s: T2 cancelled, pushes 20.
-    // t=2s: T1 pushes -1, unlocks shared. notify() pops empty T2, triggers T3.
+    // t=1s: T2 times out, pushes 20; its abandoned request is still queued.
+    // t=2s: T1 pushes -1, unlocks shared. notify() pops T2's request, triggers T3.
     //       T3 pushes 3.
     // t=3s: T3 pushes -3, unlocks.
     //std::print(std::cerr, "cancel_excl_waiter ops: {}\n", ops);
@@ -840,57 +837,58 @@ cot::task<> test_mutex_cancel_excl_waiter() {
 }
 
 // TEST: Same scenario but with two shared holders. The first unlock_shared
-//     skips notify() (old count > 1, mf_waiter set, not mf_waiter_shared).
-//     The second unlock_shared calls notify() and unblocks T3.
+//     skips notify_locked() (mf_next_excl is set and another shared lock
+//     remains). The second unlock_shared calls it and unblocks T3.
 cot::task<> test_mutex_cancel_excl_waiter_2shared() {
     cot::mutex m;
     std::vector<int> ops;
 
     // T1a: hold shared for 2s
     auto t1a = [&]() -> cot::task<> {
-        co_await m.lock_shared();
+        cot::shared_lock guard(co_await m.lock_shared());
         ops.push_back(1);
         co_await cot::after(2s);
         ops.push_back(-1);
-        m.unlock_shared();
     };
     t1a().detach();
 
     // T1b: hold shared for 3s
     auto t1b = [&]() -> cot::task<> {
-        co_await m.lock_shared();
+        cot::shared_lock guard(co_await m.lock_shared());
         ops.push_back(2);
         co_await cot::after(3s);
         ops.push_back(-2);
-        m.unlock_shared();
     };
     t1b().detach();
 
     // T2: want exclusive, cancel after 1s
     auto t2 = [&]() -> cot::task<> {
-        auto locked = co_await cot::attempt(m.lock(), cot::after(1s));
-        assert(!locked && "exclusive lock should not have succeeded");
+        cot::unique_lock guard(m, std::defer_lock);
+        co_await cot::first(guard.lock(), cot::after(1s));
         ops.push_back(20);
+        // The guard is left alone, so the abandoned request stays queued
+        // until the mutex next looks at it.
+        co_await cot::after(10s);
+        assert(!guard.owns_lock() && "exclusive lock should not have succeeded");
     };
     t2().detach();
 
     // T3: want shared, enqueues behind T2
     auto t3 = [&]() -> cot::task<> {
-        co_await m.lock_shared();
+        cot::shared_lock guard(co_await m.lock_shared());
         ops.push_back(3);
         co_await cot::after(1s);
         ops.push_back(-3);
-        m.unlock_shared();
     };
     t3().detach();
 
     co_await cot::after(100s);
 
     // t=0:  T1a,T1b acquire shared (push 1,2). T2 enqueues excl. T3 enqueues shared.
-    // t=1s: T2 cancelled, pushes 20.
-    // t=2s: T1a pushes -1, unlocks. unlock_shared does NOT notify (count was 2,
-    //       mf_waiter set, not mf_waiter_shared).
-    // t=3s: T1b pushes -2, unlocks. notify() pops empty T2, triggers T3. T3 pushes 3.
+    // t=1s: T2 times out, pushes 20; its abandoned request is still queued.
+    // t=2s: T1a pushes -1, unlocks. unlock_shared does NOT notify (two shared
+    //       locks were held, and mf_next_excl is set).
+    // t=3s: T1b pushes -2, unlocks. notify() pops T2's request, triggers T3. T3 pushes 3.
     // t=4s: T3 pushes -3.
     //std::print(std::cerr, "cancel_excl_waiter_2shared ops: {}\n", ops);
     std::vector<int> expected = {1, 2, 20, -1, -2, 3, -3};
@@ -898,12 +896,12 @@ cot::task<> test_mutex_cancel_excl_waiter_2shared() {
     std::cerr << "cancel_excl_waiter_2shared: ok\n";
 }
 
-// TEST: unique_lock: RAII, token construction, move, unlock, release
+// TEST: unique_lock: RAII, construction from `co_await lock()`, move, unlock, release
 cot::task<> test_unique_lock() {
     cot::mutex m;
     std::vector<int> ops;
 
-    // Token construction from co_await lock()
+    // Construction from co_await lock()
     auto task1 = [&]() -> cot::task<> {
         cot::unique_lock ul(co_await m.lock());
         assert(ul.owns_lock());
@@ -965,7 +963,7 @@ cot::task<> test_lock_moved_while_pending() {
         assert(!g.owns_lock());
         cot::unique_lock g2(std::move(g));
         holder.unlock();                // grants the request
-        (void) co_await req;
+        (void) co_await std::move(req);
         assert(g2.owns_lock() && !g.owns_lock());
     }
     assert(m.try_lock());               // g2 released it
@@ -977,7 +975,7 @@ cot::task<> test_lock_moved_while_pending() {
         cot::shared_lock s2;
         s2 = std::move(s);
         holder.unlock();
-        (void) co_await req;
+        (void) co_await std::move(req);
         assert(s2.owns_lock() && !s.owns_lock());
     }
     assert(m.try_lock());
@@ -1023,12 +1021,11 @@ cot::task<> test_unique_lock_move() {
     ul4 = std::move(ul3); // ul4 wasn't owned, so no unlock needed
     assert(ul4.owns_lock());
     assert(!ul3.owns_lock());
-    // ul4 destructor unlocks
+    ul4.unlock();
 
-    // adopt_lock
-    m.unlock(); // ul4 destructor unlocked above... need to re-lock
-    // Actually, let's just test adopt_lock freshly
-    co_await m.lock();
+    // adopt_lock takes over a lock held without a guard
+    (co_await m.lock()).release();
+    assert(!m.try_lock());
     {
         cot::unique_lock ul5(m, std::adopt_lock);
         assert(ul5.owns_lock());
@@ -1047,7 +1044,7 @@ cot::task<> test_unique_lock_move() {
     std::cerr << "unique_lock_move: ok\n";
 }
 
-// TEST: shared_lock: RAII, token construction, shared semantics
+// TEST: shared_lock: RAII, construction from `co_await lock_shared()`, shared semantics
 cot::task<> test_shared_lock() {
     cot::mutex m;
     std::vector<int> ops;
@@ -1100,7 +1097,7 @@ cot::task<> test_shared_lock() {
 cot::task<> test_shared_lock_move() {
     cot::mutex m;
 
-    // Token + move
+    // Construction from co_await lock_shared(), then move
     cot::shared_lock sl1(co_await m.lock_shared());
     assert(sl1.owns_lock());
     cot::shared_lock sl2(std::move(sl1));
@@ -1120,15 +1117,15 @@ cot::task<> test_shared_lock_move() {
     }
 
     // try_to_lock when exclusively held
-    co_await m.lock();
     {
+        cot::unique_lock holder(co_await m.lock());
         cot::shared_lock sl4(m, std::try_to_lock);
         assert(!sl4.owns_lock());
     }
-    m.unlock();
 
-    // adopt_lock
-    co_await m.lock_shared();
+    // adopt_lock takes over a lock held without a guard
+    (co_await m.lock_shared()).release();
+    assert(!m.try_lock());
     {
         cot::shared_lock sl5(m, std::adopt_lock);
         assert(sl5.owns_lock());
@@ -1210,89 +1207,104 @@ cot::task<> test_lock_errors() {
     std::cerr << "lock_errors: ok\n";
 }
 
-// TEST: mutex_event with any/all: tests make_event(mutex_event<shared>&)
-//     and make_event(mutex_event<shared>&&) overloads.
-cot::task<> test_mutex_event_combinators() {
+// TEST: lock guards with any/all. The event returned by a guard's `lock()`
+//     can be combined with other events. The guard owns the mutex once the
+//     request is granted; the request stays in line as long as some copy of
+//     its event is alive.
+cot::task<> test_lock_guard_combinators() {
     cot::mutex m;
 
-    // Test with `any`: lock completes, any triggers
+    // `any`: an uncontended lock completes at once
     {
-        auto me = m.lock(); // mutex_event<false>, lvalue
-        co_await cot::any(me, cot::after(10s));
-        assert(me.triggered());
-        m.unlock();
+        cot::unique_lock g(m, std::defer_lock);
+        co_await cot::any(g.lock(), cot::after(10s));
+        assert(g.owns_lock());
+    }
+    assert(m.try_lock());
+    m.unlock();
+
+    // the same with a shared guard
+    {
+        cot::shared_lock g(m, std::defer_lock);
+        co_await cot::any(g.lock(), cot::after(10s));
+        assert(g.owns_lock());
     }
 
-    // Test with `any` using rvalue mutex_event
+    // `all`: both a mutex lock and a timer must complete
     {
-        co_await cot::any(m.lock_shared(), cot::after(10s));
-        m.unlock_shared();
+        cot::unique_lock g(m, std::defer_lock);
+        co_await cot::all(g.lock(), cot::after(1s));
+        assert(g.owns_lock());
     }
 
-    // Test with `all`: both a mutex lock and a timer must complete
+    // contended: `any` races the lock against a timeout, and the lock wins
     {
-        auto me = m.lock(); // lvalue path
-        co_await cot::all(me, cot::after(1s));
-        assert(me.triggered());
-        m.unlock();
-    }
-
-    // Test contended case: hold exclusive, use any to race lock vs timeout
-    {
-        co_await m.lock();
-        // Start a shared lock attempt that will block
-        auto me = m.lock_shared();
-        assert(!me.triggered());
-        auto timeout = cot::after(1s);
-        auto winner = cot::any(me, timeout);
+        cot::unique_lock holder(co_await m.lock());
+        cot::shared_lock g(m, std::defer_lock);
+        auto winner = cot::any(g.lock(), cot::after(1s));
+        assert(!g.owns_lock());
         // Unlock after 500ms so the lock wins
         auto unlocker = [&]() -> cot::task<> {
             co_await cot::after(500ms);
-            m.unlock();
+            holder.unlock();
         };
         unlocker().detach();
         co_await winner;
-        assert(me.triggered());
-        m.unlock_shared();
+        assert(g.owns_lock());
     }
 
-    // Test contended case: timeout wins
+    // contended: the timeout wins, and the request leaves the line
     {
-        co_await m.lock();
-        auto me = m.lock_shared(); // rvalue would be consumed, use lvalue
-        assert(!me.triggered());
-        auto timeout = cot::after(1s);
-        auto winner = cot::any(me, timeout);
-        // Unlock after 2s so timeout wins
+        cot::unique_lock holder(co_await m.lock());
+        cot::shared_lock g(m, std::defer_lock);
+        auto winner = cot::any(g.lock(), cot::after(1s));
+        // Unlock after 2s so the timeout wins
         auto unlocker = [&]() -> cot::task<> {
             co_await cot::after(2s);
-            m.unlock();
+            holder.unlock();
         };
         unlocker().detach();
         co_await winner;
-        assert(!me.triggered());
-        // Clean up: let the lock eventually resolve
+        assert(!g.owns_lock());
         co_await cot::after(2s);
-        assert(me.triggered());
-        m.unlock_shared();
+        assert(!g.owns_lock());
     }
+    assert(m.try_lock());
+    m.unlock();
 
-    std::cerr << "mutex_event_combinators: ok\n";
+    // contended: the timeout wins, but a copy of the event survives, so the
+    // request stays in line and is granted later
+    {
+        cot::unique_lock holder(co_await m.lock());
+        cot::shared_lock g(m, std::defer_lock);
+        cot::event req = g.lock();
+        auto winner = cot::any(req, cot::after(1s));
+        auto unlocker = [&]() -> cot::task<> {
+            co_await cot::after(2s);
+            holder.unlock();
+        };
+        unlocker().detach();
+        co_await winner;
+        assert(!req.triggered() && !g.owns_lock());
+        co_await cot::after(2s);
+        assert(req.triggered() && g.owns_lock());
+    }
+    assert(m.try_lock());
+    m.unlock();
+
+    std::cerr << "lock_guard_combinators: ok\n";
 }
 
 // TEST: race between event trigger and mutex unlock during cot::first.
-// In `co_await cot::first(ev, guard.lock())`, when `ev` triggers in the
-// same tick that another coroutine unlocks the mutex, `m.unlock()` grants
-// the lock to `guard.lock()`'s waiter (incrementing the latch and queuing
-// the lock() coroutine to resume), but `cot::first` may select `ev` as
-// winner and destroy the guard.lock() task before its `owned_ = true`
-// runs. The mutex's latch is never decremented — the mutex stays locked
-// forever, and the unique_lock destructor (owned_ == false) does nothing.
+// In `co_await cot::first(ev, guard.lock())`, `ev` triggers in the same tick
+// in which another coroutine unlocks the mutex, and that unlock grants the
+// guard's request. `cot::first` reports `ev` as the winner, but the grant
+// must not be lost: the guard owns the mutex and unlocks it when destroyed.
+// (When `guard.lock()` was a coroutine that recorded ownership on resumption,
+// `cot::first` destroyed it before it ran, and the mutex stayed locked.)
 //
-// Trigger order in this test: `ev.trigger()` first, then `m.unlock()` via
-// h's destructor. That puts cot::first ahead of guard.lock() in asap_, so
-// cot::first wakes first, picks ev, and tears down the still-suspended
-// guard.lock() — closing on the latch increment from notify_locked.
+// Trigger order in this test: `ev.trigger()` first, then the unlock via
+// h's destructor, so cot::first wakes with `ev` as its winner.
 cot::task<> test_unique_lock_first_race() {
     cot::mutex m;
     cot::event ev;
@@ -1328,6 +1340,207 @@ cot::task<> test_unique_lock_first_race() {
 
     std::cerr << "test_unique_lock_first_race: "
               << (soft_assert_failed ? "FAIL (mutex leaked)" : "ok") << "\n";
+}
+
+// TEST: a coroutine that is waiting for a mutex, or that has been granted
+// the mutex but has not resumed yet, can be destroyed without leaving the
+// mutex locked
+cot::task<> test_mutex_waiter_destroyed() {
+    cot::mutex m;
+    auto unlocked = [&] {
+        bool ok = m.try_lock();
+        if (ok) {
+            m.unlock();
+        }
+        return ok;
+    };
+    auto waiter = [&]() -> cot::task<> {
+        cot::unique_lock guard(co_await m.lock());
+        co_await cot::after(1s);
+    };
+    auto shared_waiter = [&]() -> cot::task<> {
+        cot::shared_lock guard(co_await m.lock_shared());
+        co_await cot::after(1s);
+    };
+    // waits for the mutex with a timeout; true if it got the mutex
+    auto timed_waiter = [&](cot::duration timeout) -> cot::task<bool> {
+        cot::unique_lock guard(m, std::defer_lock);
+        co_await cot::first(guard.lock(), cot::after(timeout));
+        co_return guard.owns_lock();
+    };
+    auto timed_shared_waiter = [&](cot::duration timeout) -> cot::task<bool> {
+        cot::shared_lock guard(m, std::defer_lock);
+        co_await cot::first(guard.lock(), cot::after(timeout));
+        co_return guard.owns_lock();
+    };
+
+    // The driver is cleared while one coroutine holds the mutex and another
+    // waits for it. Clearing unwinds the holder, which grants the mutex to
+    // the waiter, which is unwound in turn. (Runs synchronously, before the
+    // harness's loop().)
+    waiter().detach();
+    waiter().detach();
+    cot::clear();
+    cot::loop();
+    assert(unlocked());
+
+    // destroyed between the grant and its resumption
+    assert(m.try_lock());
+    {
+        auto t = waiter();              // queued behind our lock
+        m.unlock();                     // grants the mutex to `t`...
+    }                                   // ...which is destroyed before it runs
+    assert(unlocked());
+    assert(m.try_lock());
+    {
+        auto t = shared_waiter();
+        m.unlock();
+    }
+    assert(unlocked());
+
+    // destroyed before the grant: its request is skipped
+    assert(m.try_lock());
+    {
+        auto t = waiter();
+    }
+    {
+        auto t = waiter();
+        m.unlock();
+        co_await t;
+    }
+    assert(unlocked());
+
+    // loses an `attempt()` in the tick in which it is granted the mutex
+    {
+        cot::event ev;
+        auto holder = [&]() -> cot::task<> {
+            cot::unique_lock h(co_await m.lock());
+            co_await cot::after(1s);
+            ev.trigger();               // wakes `attempt` first...
+        };                              // ...then `h` unlocks, granting `waiter`
+        auto ht = holder();
+        auto r = co_await cot::attempt(waiter(), ev);
+        assert(!r && ht.done());
+        assert(unlocked());
+    }
+
+    // a waiter with a timeout is destroyed after the grant, before it runs
+    assert(m.try_lock());
+    {
+        auto t = timed_waiter(10s);
+        m.unlock();
+    }
+    assert(unlocked());
+    assert(m.try_lock());
+    {
+        auto t = timed_shared_waiter(10s);
+        m.unlock();
+    }
+    assert(unlocked());
+
+    // a waiter that timed out gave up its request, even if the task is
+    // still around when the mutex is next unlocked
+    assert(m.try_lock());
+    {
+        auto t = timed_waiter(1s);
+        bool r = co_await t;
+        assert(!r);
+        m.unlock();
+        assert(unlocked());
+    }
+
+    std::cerr << "mutex_waiter_destroyed: ok\n";
+}
+
+// TEST: dropping every copy of the event returned by a lock guard's `lock()`
+// drops the lock attempt, so an attempt that lost a race with a timeout is
+// out of line and the guard can ask again.
+cot::task<> test_lock_guard_timeout() {
+    cot::mutex m;
+    auto waiter = [&](bool& got, cot::event done) -> cot::task<> {
+        cot::unique_lock g(co_await m.lock());
+        got = true;
+        co_await done;
+    };
+    auto deadlock = [](auto f) {
+        try {
+            f();
+        } catch (const std::system_error& e) {
+            return e.code() == std::errc::resource_deadlock_would_occur;
+        }
+        return false;
+    };
+
+    // a request that timed out does not get the mutex; the next waiter does
+    bool locked = m.try_lock();
+    assert(locked);
+    cot::unique_lock guard(m, std::defer_lock);
+    auto x = co_await cot::first(guard.lock(), cot::after(1s));
+    assert(x.index() == 1 && !guard.owns_lock());
+    bool got = false;
+    cot::event done;
+    auto wt = waiter(got, done);
+    m.unlock();
+    co_await cot::asap();
+    assert(got && !guard.owns_lock());
+
+    // the guard can ask again; while that attempt is outstanding, asking
+    // once more is an error
+    {
+        auto me = guard.lock();
+        assert(!me.triggered());
+        assert(deadlock([&] { (void) guard.lock(); }));
+        assert(deadlock([&] { (void) guard.try_lock(); }));
+        done.trigger();
+        co_await wt;
+        assert(me.triggered() && guard.owns_lock());
+    }
+    // the guard holds the mutex, although the event is gone
+    assert(guard.owns_lock());
+    assert(deadlock([&] { (void) guard.lock(); }));
+    guard.unlock();
+
+    // an attempt wrapped in another event lasts as long as that event does
+    locked = m.try_lock();
+    assert(locked);
+    {
+        cot::event e = cot::any(guard.lock(), cot::after(10s));
+        assert(!e.triggered());
+        assert(deadlock([&] { (void) guard.lock(); }));
+    }
+    m.unlock();
+    assert(!guard.owns_lock());
+
+    // `try_lock()` works after a timeout too
+    locked = m.try_lock();
+    assert(locked);
+    x = co_await cot::first(guard.lock(), cot::after(1s));
+    assert(x.index() == 1);
+    assert(!guard.try_lock());
+    m.unlock();
+    assert(guard.try_lock() && guard.owns_lock());
+    guard.unlock();
+
+    // shared guards behave the same way
+    locked = m.try_lock();
+    assert(locked);
+    cot::shared_lock sguard(m, std::defer_lock);
+    x = co_await cot::first(sguard.lock(), cot::after(1s));
+    assert(x.index() == 1);
+    m.unlock();
+    locked = m.try_lock();      // fails if the dead request was granted
+    assert(locked && !sguard.owns_lock());
+    {
+        auto me = sguard.lock();
+        m.unlock();
+        assert(me.triggered() && sguard.owns_lock());
+    }
+    sguard.unlock();
+
+    locked = m.try_lock();
+    assert(locked);
+    m.unlock();
+    std::cerr << "test_lock_guard_timeout: ok\n";
 }
 
 // TEST: first() returns the earliest-completing task's result as a variant
@@ -2927,7 +3140,7 @@ cot::task<> test_task_lifetime() {
     };
     auto frame = std::make_shared<int>(0);
 
-    printer(1, frame);                  // `task` destroyed → coroutine destroyed
+    (void) printer(1, frame);           // `task` destroyed → coroutine destroyed
     assert(frame.use_count() == 1);
     auto t2 = printer(2, frame);        // `task` preserved → coroutine lives
     auto t3 = printer(3, frame);
@@ -3088,11 +3301,11 @@ cot::task<> test_mutex_fifo() {
     cot::mutex m;
     std::vector<int> ops;
     auto plain = [&](int id) -> cot::task<> {
-        co_await m;
+        cot::unique_lock guard = co_await m;
         ops.push_back(id);
         co_await cot::after(1s);
         ops.push_back(-id);
-        m.unlock();
+        guard.unlock();
     };
     auto guarded = [&](int id) -> cot::task<> {
         cot::unique_lock guard(co_await m);
@@ -3130,14 +3343,12 @@ cot::task<> test_mutex_shared_access() {
     cot::mutex m;
     std::vector<int> ops;
     auto reader = [&](int id) -> cot::task<> {
-        co_await m.lock_shared();
+        cot::shared_lock guard(co_await m.lock_shared());
         ops.push_back(id);
-        m.unlock_shared();
     };
     auto writer = [&](int id) -> cot::task<> {
-        co_await m.lock();
+        cot::unique_lock guard(co_await m.lock());
         ops.push_back(id);
-        m.unlock();
     };
 
     assert(m.try_lock_shared());        // free
@@ -3190,6 +3401,401 @@ cot::task<> test_lock_guard_race_timeout() {
     assert(guard.owns_lock() && ht.done());
     assert(cot::now() - start < 1s);
     std::cerr << "test_lock_guard_race_timeout: ok\n";
+}
+
+// TEST: `cot::attempt` on a mutex or lock guard waits for the mutex until an
+// event triggers. The guard it returns owns the mutex only if the mutex was
+// acquired first; a guard that gave up has left the mutex's queue. A guard
+// must be passed by value.
+template <typename G>
+concept lock_attemptable = requires (G g) {
+    cot::attempt(std::forward<G>(g), cot::event());
+};
+static_assert(lock_attemptable<cot::unique_lock> && lock_attemptable<cot::shared_lock>);
+static_assert(!lock_attemptable<cot::unique_lock&> && !lock_attemptable<cot::shared_lock&>);
+cot::task<> test_mutex_attempt() {
+    cot::mutex m;
+    auto unlocked = [&] {
+        bool ok = m.try_lock();
+        if (ok) {
+            m.unlock();
+        }
+        return ok;
+    };
+
+    // a free mutex is acquired at once, whatever form the lock takes
+    {
+        cot::unique_lock g = co_await cot::attempt(m, cot::after(1s));
+        assert(g.owns_lock() && g.mutex() == &m);
+    }
+    assert(unlocked());
+    {
+        auto g = co_await cot::attempt(m.lock(), cot::after(1s));
+        assert(g.owns_lock());
+    }
+    {
+        cot::shared_lock g = co_await cot::attempt(m.lock_shared(), cot::after(1s));
+        assert(g.owns_lock() && m.try_lock_shared());
+        m.unlock_shared();
+    }
+    {
+        auto g = co_await cot::attempt(cot::unique_lock(m, std::defer_lock), cot::after(1s));
+        assert(g.owns_lock());
+        // a guard that already owns the mutex comes straight back
+        g = co_await cot::attempt(std::move(g), cot::event());
+        assert(g.owns_lock());
+    }
+    assert(unlocked());
+
+    // contended, and granted before the timeout
+    {
+        cot::unique_lock holder(co_await m.lock());
+        auto unlocker = [&]() -> cot::task<> {
+            co_await cot::after(500ms);
+            holder.unlock();
+        };
+        unlocker().detach();
+        auto start = cot::now();
+        auto g = co_await cot::attempt(m, cot::after(1s));
+        assert(g.owns_lock() && cot::now() - start < 1s);
+    }
+    assert(unlocked());
+
+    // contended, and timed out: the guard still names the mutex, but is out
+    // of line, so a later unlock does not grant it the mutex
+    {
+        cot::unique_lock holder(co_await m.lock());
+        auto start = cot::now();
+        auto g = co_await cot::attempt(m, cot::after(1s));
+        assert(!g.owns_lock() && !g && g.mutex() == &m);
+        assert(cot::now() - start >= 1s);
+        holder.unlock();
+        assert(!g.owns_lock() && unlocked());
+
+        // the guard can try again
+        cot::unique_lock holder2(co_await m.lock());
+        auto unlocker = [&]() -> cot::task<> {
+            co_await cot::after(500ms);
+            holder2.unlock();
+        };
+        unlocker().detach();
+        g = co_await cot::attempt(std::move(g), cot::after(10s));
+        assert(g.owns_lock());
+    }
+    assert(unlocked());
+
+    // an event that has already triggered makes attempt() a try-lock
+    {
+        cot::event done;
+        done.trigger();
+        cot::unique_lock holder(co_await m.lock());
+        auto g = co_await cot::attempt(m, done);
+        assert(!g.owns_lock());
+        holder.unlock();
+        g = co_await cot::attempt(std::move(g), done);
+        assert(g.owns_lock());
+    }
+    assert(unlocked());
+
+    // the task can be stored and awaited later
+    {
+        cot::unique_lock holder(co_await m.lock());
+        auto t = cot::attempt(m.lock(), cot::after(10s));
+        co_await cot::after(1s);
+        holder.unlock();
+        auto g = co_await t;
+        assert(g.owns_lock());
+    }
+    assert(unlocked());
+
+    // destroying the task gives up its request, or its lock
+    {
+        cot::unique_lock holder(co_await m.lock());
+        {
+            auto t = cot::attempt(m, cot::after(10s));
+            co_await cot::after(1s);
+        }
+        holder.unlock();
+        assert(unlocked());
+    }
+    assert(m.try_lock());
+    {
+        auto t = cot::attempt(m.lock_shared(), cot::after(10s));
+        m.unlock();                     // grants the request...
+    }                                   // ...and the task is destroyed before it runs
+    assert(unlocked());
+
+    // an event and the grant in the same tick: the guard owns the mutex
+    {
+        cot::event ev;
+        auto holder = [&]() -> cot::task<> {
+            cot::unique_lock h(co_await m.lock());
+            co_await cot::after(1s);
+            ev.trigger();               // wakes the attempt...
+        };                              // ...then `h` unlocks, granting the request
+        auto ht = holder();
+        auto g = co_await cot::attempt(m, ev);
+        assert(g.owns_lock() && ht.done());
+    }
+    assert(unlocked());
+
+    // a guard with no mutex
+    bool caught = false;
+    try {
+        (void) co_await cot::attempt(cot::unique_lock(), cot::after(1s));
+    } catch (const std::system_error& e) {
+        caught = e.code() == std::errc::operation_not_permitted;
+    }
+    assert(caught);
+    std::cerr << "test_mutex_attempt: ok\n";
+}
+
+// TEST: a guard from `m.lock()` that is not awaited holds a place in line.
+// It owns the mutex once its turn comes, and `co_await std::move(guard)`
+// waits for that. Destroying it, releasing it, or assigning over it gives up
+// the place.
+cot::task<> test_lock_guard_in_line() {
+    cot::mutex m;
+    auto unlocked = [&] {
+        bool ok = m.try_lock();
+        if (ok) {
+            m.unlock();
+        }
+        return ok;
+    };
+    auto fails = [](std::errc code, auto f) {
+        try {
+            f();
+        } catch (const std::system_error& e) {
+            return e.code() == code;
+        }
+        return false;
+    };
+
+    // a discarded `co_await m.lock()` unlocks at once
+    (void) co_await m.lock();
+    assert(unlocked());
+    (void) co_await m.lock_shared();
+    assert(unlocked());
+
+    // guards take the mutex in the order they asked, awaited or not
+    {
+        cot::unique_lock holder(co_await m.lock());
+        cot::unique_lock g1 = m.lock(), g2 = m.lock();
+        assert(!g1.owns_lock() && !g2.owns_lock() && g2.mutex() == &m);
+        holder.unlock();
+        assert(g1.owns_lock() && !g2.owns_lock());
+        // a guard that is in line cannot ask again, and cannot unlock
+        assert(fails(std::errc::resource_deadlock_would_occur, [&] { (void) g2.lock(); }));
+        assert(fails(std::errc::resource_deadlock_would_occur, [&] { (void) g2.try_lock(); }));
+        assert(fails(std::errc::operation_not_permitted, [&] { g2.unlock(); }));
+        g1.unlock();
+        assert(g2.owns_lock());         // it kept its place
+    }
+    assert(unlocked());
+
+    // `co_await std::move(guard)` waits for the place the guard already has
+    {
+        cot::unique_lock holder(co_await m.lock());
+        cot::unique_lock g1 = m.lock();
+        bool got2 = false;
+        auto second = [&]() -> cot::task<> {
+            cot::unique_lock g2(co_await m.lock());
+            got2 = true;
+        };
+        auto t2 = second();             // in line behind `g1`
+        auto unlocker = [&]() -> cot::task<> {
+            co_await cot::after(1s);
+            holder.unlock();
+        };
+        unlocker().detach();
+        g1 = co_await std::move(g1);
+        assert(g1.owns_lock() && !got2);
+        g1.unlock();
+        co_await cot::asap();
+        assert(got2);
+    }
+    assert(unlocked());
+
+    // a guard that is not in line gets in line when awaited
+    {
+        cot::unique_lock holder(co_await m.lock());
+        auto unlocker = [&]() -> cot::task<> {
+            co_await cot::after(1s);
+            holder.unlock();
+        };
+        unlocker().detach();
+        cot::unique_lock g = co_await cot::unique_lock(m, std::defer_lock);
+        assert(g.owns_lock() && !holder.owns_lock());
+    }
+    {
+        cot::shared_lock g = co_await cot::shared_lock(m, std::defer_lock);
+        assert(g.owns_lock());
+    }
+    assert(unlocked());
+
+    // giving up a place: destroyed, released, or assigned over
+    {
+        cot::unique_lock holder(co_await m.lock());
+        {
+            cot::unique_lock g = m.lock();
+        }
+        cot::unique_lock g = m.lock();
+        assert(g.release() == &m && g.mutex() == nullptr);
+        g = m.lock();
+        g = cot::unique_lock(m, std::defer_lock);
+        holder.unlock();
+        assert(!g.owns_lock() && unlocked());
+    }
+
+    // a guard released after its request was granted leaves the mutex locked
+    {
+        cot::unique_lock holder(co_await m.lock());
+        cot::shared_lock g = m.lock_shared();
+        holder.unlock();
+        assert(g.release() == &m);
+        assert(!unlocked());
+        m.unlock_shared();
+        assert(unlocked());
+    }
+
+    // when a guard lets go of its place, its event triggers without a
+    // grant, so nothing is left waiting on it; the mutex is not left locked
+    {
+        cot::unique_lock holder(co_await m.lock());
+        cot::event e1, e2;
+        {
+            cot::unique_lock g(m, std::defer_lock);
+            e1 = g.lock();
+            e2 = e1;
+            assert(!e1.triggered());
+        }
+        assert(e1.triggered() && e2.triggered() && holder.owns_lock());
+        cot::unique_lock g(m, std::defer_lock);
+        e1 = g.lock();
+        assert(!e1.triggered());
+        assert(g.release() == &m && e1.triggered() && holder.owns_lock());
+        holder.unlock();
+        assert(unlocked());
+    }
+
+    // an abandoned exclusive request stops blocking the shared waiter behind
+    // it as soon as its guard notices
+    {
+        cot::shared_lock holder(co_await m.lock_shared());
+        cot::unique_lock g(m, std::defer_lock);
+        cot::shared_lock behind;
+        {
+            cot::event e = g.lock();    // exclusive: waits for `holder`
+            behind = m.lock_shared();   // compatible with `holder`, but behind `g`
+            assert(!e.triggered() && !behind.owns_lock());
+        }                               // `g`'s attempt is over
+        assert(!g.owns_lock());         // `g` notices and leaves the line
+        assert(behind.owns_lock());
+    }
+    assert(unlocked());
+
+    std::cerr << "test_lock_guard_in_line: ok\n";
+}
+
+// TEST: user flags belong to the user only on plain events. The library keeps
+// its own state in the flags of a mutex request, so those cannot be set.
+// TEST: Triggering a lock request’s event by hand wakes whoever waits on the
+// event but grants nothing. Only the mutex’s own trigger makes a guard own
+// the lock, so the mutex stays consistent.
+cot::task<> test_lock_request_hand_trigger() {
+    cot::mutex m;
+    cot::unique_lock holder(co_await m.lock());
+
+    // the guard does not own the lock, and it leaves the line
+    cot::unique_lock g(m, std::defer_lock);
+    cot::event request = g.lock();
+    assert(request.trigger());
+    assert(request.triggered() && !g.owns_lock() && holder.owns_lock());
+    holder.unlock();
+    assert(!g.owns_lock());
+    assert(m.try_lock());
+    m.unlock();
+
+    // the guard can ask again
+    co_await g.lock();
+    assert(g.owns_lock());
+    g.unlock();
+
+    // a coroutine waiting on the event wakes without the lock
+    holder = co_await m.lock();
+    bool woke = false, owned = true;
+    auto waiter = [&]() -> cot::task<> {
+        cot::unique_lock wg(m, std::defer_lock);
+        request = wg.lock();
+        co_await request;
+        woke = true;
+        owned = wg.owns_lock();
+    };
+    auto wt = waiter();
+    co_await cot::after(1s);
+    assert(!woke);
+    request.trigger();
+    co_await cot::after(1s);
+    assert(woke && !owned && holder.owns_lock());
+    holder.unlock();
+
+    // `attempt` and `co_await` on such a guard get in line afresh
+    holder = co_await m.lock();
+    request = g.lock();
+    request.trigger();
+    g = co_await cot::attempt(std::move(g), cot::after(1s));
+    assert(!g.owns_lock() && holder.owns_lock());
+    holder.unlock();
+    request = g.lock();
+    assert(g.owns_lock());              // free mutex: owned at once
+    g.unlock();
+
+    // a hand-triggered request at the head of the line gives way once its
+    // guard notices
+    cot::shared_lock reader(co_await m.lock_shared());
+    cot::unique_lock writer(m, std::defer_lock);
+    request = writer.lock();
+    cot::shared_lock reader2 = m.lock_shared();     // in line behind `writer`
+    assert(!reader2.owns_lock());
+    request.trigger();
+    assert(!writer.owns_lock());
+    assert(reader2.owns_lock());
+
+    std::cerr << "test_lock_request_hand_trigger: ok\n";
+}
+
+cot::task<> test_event_user_flags() {
+    auto denied = [](auto f) {
+        try {
+            f();
+        } catch (const std::system_error& e) {
+            return e.code() == std::errc::operation_not_permitted;
+        }
+        return false;
+    };
+
+    cot::event e;
+    assert(e.user_flags() == 0);
+    e.set_user_flags(5);
+    assert(e.user_flags() == 5);
+    e.set_user_flags(15);               // there are four user flags
+    assert(denied([&] { e.set_user_flags(16); }));
+    e.trigger();
+    assert(e.user_flags() == 15);
+
+    cot::mutex m;
+    cot::unique_lock holder(co_await m.lock());
+    cot::shared_lock g(m, std::defer_lock);
+    cot::event request = g.lock();
+    assert(denied([&] { request.set_user_flags(0); }));
+    holder.unlock();
+    assert(request.triggered() && g.owns_lock());
+    assert(!request.trigger());         // already triggered: no effect
+    assert(m.try_lock_shared());        // granted as a shared lock
+    m.unlock_shared();
+
+    std::cerr << "test_event_user_flags: ok\n";
 }
 
 int main(int argc, char* argv[]) {
@@ -3263,8 +3869,10 @@ int main(int argc, char* argv[]) {
     run("shared_lock", test_shared_lock);
     run("shared_lock_move", test_shared_lock_move);
     run("lock_errors", test_lock_errors);
-    run("mutex_event_combinators", test_mutex_event_combinators);
+    run("lock_guard_combinators", test_lock_guard_combinators);
     run("unique_lock_first_race", test_unique_lock_first_race);
+    run("mutex_waiter_destroyed", test_mutex_waiter_destroyed);
+    run("lock_guard_timeout", test_lock_guard_timeout);
     run("first", test_first);
     run("first_immediate", test_first_immediate);
     run("first_last_wins", test_first_last_wins);
@@ -3356,6 +3964,10 @@ int main(int argc, char* argv[]) {
     run("mutex_fifo", test_mutex_fifo);
     run("mutex_shared_access", test_mutex_shared_access);
     run("lock_guard_race_timeout", test_lock_guard_race_timeout);
+    run("mutex_attempt", test_mutex_attempt);
+    run("lock_guard_in_line", test_lock_guard_in_line);
+    run("lock_request_hand_trigger", test_lock_request_hand_trigger);
+    run("event_user_flags", test_event_user_flags);
 
     if (ran == 0) {
         std::print(std::cerr, "No matching tests\n");

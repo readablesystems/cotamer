@@ -723,8 +723,7 @@ task<http_message> http_parser::receive(ticket_type ticket) {
     char stackbuf[bufsize];
     message_data md;
     md.hm.status_code_ = 0;
-    co_await std::move(ticket.ev_);
-    unique_lock guard(std::move(ticket.lock_));
+    unique_lock guard(co_await std::move(ticket.lock_));
 
     // After an error, upgrade, or EOF, no more HTTP messages can be received
     if (upgraded_ && hp_.error == HPE_OK) {

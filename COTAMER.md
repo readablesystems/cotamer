@@ -95,8 +95,8 @@ most event operations are thread-safe—it works to construct, trigger, and awai
 the same event on three different threads. (Event assignment with `operator=` is
 not thread-safe.)
 
-When multiple events trigger at the same logical time, they run in the order
-they were registered:
+When multiple events trigger at the same logical time, their coroutines run in
+the order the events were registered:
 
 ```cpp
 cot::task<> awaiter(int n, cot::event e) {
@@ -200,7 +200,7 @@ cot::task<> printer(int i) {
 }
 
 int main() {
-    printer(0);             // `task` destroyed → coroutine destroyed
+    (void) printer(0);      // `task` destroyed → coroutine destroyed
     auto t = printer(1);    // `task` preserved → coroutine lives
     cot::loop();
 }

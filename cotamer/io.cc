@@ -180,11 +180,10 @@ event_handle fd_event_set::watch(int fd, fdevent imask, fd_body* body,
                                  driver* drv) {
     if (imask == fdevent::none) {
         // never fires (but can be triggered by hand)
-        return event_handle{new event_body};
+        return event_handle{new event_body(ef_empty | efk_fd)};
     } else if (fd < 0) {
         // A closed or unopened fd is always ready: I/O on it fails at once.
-        event_handle eh{new event_body};
-        eh->set_user_flags(int(imask) << efs_user);
+        event_handle eh{new event_body(ef_empty | efk_fd | (int(imask) << efs_user))};
         eh->trigger();
         return eh;
     }
@@ -231,7 +230,7 @@ event_handle fd_event_set::watch(int fd, fdevent imask, fd_body* body,
     fdi.wtail = wix;
 
     // construct and return event
-    wr->ev = event_handle{new event_body};
+    wr->ev = event_handle{new event_body(ef_empty | efk_fd)};
     return wr->ev;
 }
 
@@ -348,7 +347,7 @@ inline bool fd_batch::add(int pollfd, const fd_update& fdu, fdevent old_mask) {
     if (oldr == newr && oldw == neww) {
         return true;
     }
-    if (capacity - changes < (oldr == newr ? 0 : 2) + (oldw == neww ? 0 : 1)) {
+    if (int(capacity) - changes < (oldr == newr ? 0 : 2) + (oldw == neww ? 0 : 1)) {
         clear(pollfd);
     }
     void* udata = reinterpret_cast<void*>(uintptr_t(fdu.epoch));

@@ -12,7 +12,9 @@ template <typename T> class task;
 class driver;
 class fd;
 class mutex;
-template <bool shared> class mutex_event;
+template <bool shared> class mutex_guard;
+using unique_lock = mutex_guard<false>;
+using shared_lock = mutex_guard<true>;
 template <typename T> task<T> forward(task<T>);
 namespace detail {
 struct event_body;
@@ -21,8 +23,11 @@ struct quorum_event_body;
 struct signal_set;
 template <typename T> struct task_promise;
 template <typename T> struct task_awaiter;
+struct task_promise_base;
 struct task_event_awaiter;
-template <bool shared> struct task_mutex_event_awaiter;
+template <bool shared> struct task_mutex_guard_awaiter;
+template <bool shared, typename... Es>
+task<mutex_guard<shared>> attempt_lock(mutex_guard<shared>, Es&&...);
 struct task_resolution_awaiter;
 struct task_final_awaiter;
 struct interest_event_awaiter;

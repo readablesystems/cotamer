@@ -74,8 +74,8 @@ cot::task<> printer_asap(int i) {
 }
 
 int test_lifetime_1() {
-    printer_asap(0);             // `task` destroyed → `printer` coroutine destroyed
-    auto t = printer_asap(1);    // `task` preserved → `printer` coroutine lives
+    (void) printer_asap(0);      // `task` destroyed → coroutine destroyed
+    auto t = printer_asap(1);    // `task` preserved → coroutine lives
     cot::loop();
     return 1;
 }
@@ -106,8 +106,8 @@ int test_lifetime_2() {
 
 
 int test_lifetime_3() {
-    printer_asap(0).detach();    // `task` detached → `printer` coroutine lives
-    auto t = printer_asap(1);    // `task` preserved → `printer` coroutine lives
+    printer_asap(0).detach();    // `task` detached → coroutine lives
+    auto t = printer_asap(1);    // `task` preserved → coroutine lives
     cot::loop();
     return 1;
 }
@@ -127,31 +127,29 @@ cot::task<> print_after(cot::duration time, int i) {
 cot::task<> print_by_value() {
     co_await cot::first(print_after(10s, 10), print_after(20s, 20));
     co_await cot::after(40s);
+    // Outputs:
+    // print_after(10)
+    // (The print_after(20) task is destroyed when cot::first returns.)
 }
-
-// Outputs:
-// print_after(10)
-
 
 cot::task<> print_by_reference() {
     auto p10 = print_after(10s, 10), p20 = print_after(20s, 20);
     co_await cot::first(p10, p20);
     co_await cot::after(40s);
+    // Outputs:
+    // print_after(10)
+    // print_after(20)
+    // (The print_after(20) task is passed by reference, so outlives cot::first.)
 }
 
-// Outputs:
-// print_after(10)
-// print_after(20)
-
-
 cot::task<> print_by_move() {
+    // Use `std::move` to get value-passing semantics for a named task.
     auto p10 = print_after(10s, 10), p20 = print_after(20s, 20);
     co_await cot::first(std::move(p10), std::move(p20));
     co_await cot::after(40s);
+    // Outputs:
+    // print_after(10)
 }
-
-// Outputs:
-// print_after(10)
 
 
 // COTAMER.md: Event loop
@@ -249,10 +247,9 @@ int test_event_arm_copies() {
     assert(e == e_copy);           // `operator==` tests underlying occurrence
     assert(!e.triggered() && !e_copy.triggered());
     e.trigger();                   // trigger underlying occurrence
-    assert(e == e_copy);
     assert(e.triggered() && e_copy.triggered());  // also triggers copy
     e.arm();                       // rearm `e`
-    assert(e != e_copy);           // but `e_copy` still refers to original
+    assert(e != e_copy);           // `e_copy` still refers to original
     assert(!e.triggered() && e_copy.triggered());
     return 0;
 }
@@ -320,22 +317,24 @@ cot::task<> pipe_echo() {
 
 // COTAMERIO.md: TCP
 
-cot::task<> handle_echo(cot::fd f) {
-    char buf[4096];
-    while (true) {
-        auto n = co_await cot::recv(f, buf, sizeof(buf));
-        if (!n || *n == 0) {
-            break;
-        }
-        co_await cot::send_all(f, buf, *n);
-    }
-}
+cot::task<> handle_connection(cot::fd f);
 
 cot::task<> echo_server() {
     auto lfd = co_await cot::tcp_listen("127.0.0.1:9000");
     while (true) {
         auto cfd = co_await cot::tcp_accept(lfd);
-        handle_echo(std::move(cfd)).detach();
+        handle_connection(std::move(cfd)).detach();
+    }
+}
+
+cot::task<> handle_connection(cot::fd f) {
+    while (true) {
+        char buf[4096];
+        auto n = co_await cot::recv(f, buf, sizeof(buf));
+        if (!n || *n == 0) {
+            break;
+        }
+        co_await cot::send_all(f, buf, *n);
     }
 }
 
@@ -349,28 +348,53 @@ struct lockable_fd {
 
 cot::task<> write_message(lockable_fd& lfd, std::string message) {
     cot::unique_lock guard(co_await lfd.mutex);
-    // critical section — automatically unlocked when guard goes out of scope
-    // or coroutine is destroyed. `cot::send` may suspend internally on
+    // Critical section. `cot::send_all` may suspend internally on
     // `writable(lfd.f)`; the guard keeps interleaved writes from other
     // coroutines from corrupting our message across those suspensions.
-    co_await cot::send(lfd.f, message.data(), message.size());
+    // The guard automatically unlocks the mutex when the coroutine exits.
+    co_await cot::send_all(lfd.f, message.data(), message.size());
+}
+
+cot::task<> mutex_construction_tags(cot::mutex& m) {
+    {
+        cot::unique_lock guard(m, std::defer_lock);    // don’t lock yet
+        co_await guard.lock();                         // lock explicitly later
+    }
+    {
+        cot::unique_lock guard(m, std::try_to_lock);   // non-blocking attempt
+        if (guard.owns_lock()) {
+            // acquired; `if (guard)` would also work
+        }
+    }
 }
 
 cot::task<> mutex_with_timeout(cot::mutex& m) {
-    auto result = co_await cot::attempt(m.lock(), cot::after(1s));
-    if (result) {
-        cot::unique_lock guard(*result);
+    cot::unique_lock guard(m, std::defer_lock);
+    co_await cot::first(guard.lock(), cot::after(1s));
+    if (guard) {    // or, equivalently, `if (guard.owns_lock())`
         // acquired within 1 second
     } else {
-        // timed out — lock was not acquired; this coroutine loses its place in line
+        // timed out — lock was not acquired
+    }
+}
+
+cot::task<> mutex_attempt(cot::mutex& m) {
+    cot::unique_lock guard = co_await cot::attempt(m, cot::after(1s));
+    if (guard) {
+        // acquired within 1 second
+    } else {
+        // timed out — lock was not acquired
     }
 }
 
 cot::task<> test_mutex_with_timeout() {
     cot::mutex m;
+    co_await mutex_construction_tags(m);
     co_await mutex_with_timeout(m);   // free lock: acquires immediately
+    co_await mutex_attempt(m);
     cot::unique_lock guard(co_await m.lock());
     co_await mutex_with_timeout(m);   // contended: must time out
+    co_await mutex_attempt(m);
 }
 
 
@@ -381,6 +405,7 @@ cot::task<> test_mutex_with_timeout() {
 cot::task<std::string> fetch_robots_txt(std::string host) {
     auto fd = co_await cot::tcp_connect(std::format("{}:80", host));
     cot::http_parser hp(std::move(fd), cot::http_parser::client, host);
+
     cot::http_message req(HTTP_GET, "/robots.txt");
     auto ticket = co_await hp.send_request(std::move(req));
     co_return (co_await hp.receive(std::move(ticket))).body();
@@ -461,9 +486,11 @@ int main(int argc, char* argv[]) {
         (void) &dequeue_work_logged;
         (void) &lazy;
         (void) &echo_server;
-        (void) &handle_echo;
+        (void) &handle_connection;
         (void) &write_message;
+        (void) &mutex_construction_tags;
         (void) &mutex_with_timeout;
+        (void) &mutex_attempt;
 #if COTAMER_HAVE_LLHTTP
         (void) &http_connection;
 #endif

@@ -273,7 +273,6 @@ public:
     class ticket_type {
     private:
         unique_lock lock_;
-        mutex_event<false> ev_;
         inline explicit ticket_type(mutex&);
         friend class http_parser;
     };
@@ -723,7 +722,7 @@ inline bool http_parser::should_keep_alive() const {
 }
 
 inline http_parser::ticket_type::ticket_type(mutex& m)
-    : lock_(m, std::defer_lock), ev_(lock_.lock()) {
+    : lock_(m.lock()) {
 }
 
 inline task<http_message> http_parser::receive() {

@@ -99,7 +99,7 @@ inline event triggered_event() {
 //    (by `co_await`ing the task or calling `start()`).
 
 template <typename T = void>
-class task {
+class [[nodiscard]] task {
 public:
     using promise_type = detail::task_promise<T>;
     using handle_type = std::coroutine_handle<promise_type>;
@@ -149,28 +149,39 @@ struct resolve {};
 // Event combinators.
 // any(e1, e2, ...) — triggers when any one of its arguments triggers.
 // all(e1, e2, ...) — triggers when all of its arguments have triggered.
-// Arguments can be events, `mutex_event`s, or `interest{}` (a lazy-start
-// placeholder).
+// Arguments can be events or `interest{}` (a lazy-start placeholder).
 template <typename... Es> inline event any(Es&&... es);
 template <typename... Es> inline event all(Es&&... es);
 
 // race(task...) — run several tasks, all of the same type, and return the
 // result of the first one that completes.
 template <typename... Ts>
-[[nodiscard]] task<common_task_value_type_t<Ts...>> race(Ts&&... rest);
+task<common_task_value_type_t<Ts...>> race(Ts&&... rest);
 template <typename T>
-[[nodiscard]] task<T> race();             // never completes
+task<T> race();             // never completes
 
 // attempt(task, events...) — race a task against events. Returns the task's
 // result, wrapped in std::optional, if the task completes first, or
 // std::nullopt if one of the events triggers first.
 template <typename T, typename... Es>
-[[nodiscard]] task<std::optional<task_attempt_type_t<T>>> attempt(T&& t, Es&&... es);
+task<std::optional<task_attempt_type_t<T>>> attempt(T&& t, Es&&... es);
+
+// attempt(lock, events...) — wait for a mutex until one of the events
+// triggers. `lock` is a mutex, or a lock guard passed by value, such as the
+// result of `mutex.lock()`. Returns a guard that owns the mutex if the mutex
+// was acquired first. Otherwise, the returned guard does not own the mutex
+// and has left the mutex's queue.
+template <bool shared, typename... Es>
+task<mutex_guard<shared>> attempt(mutex_guard<shared>&& guard, Es&&... es);
+template <bool shared, typename... Es>
+task<mutex_guard<shared>> attempt(mutex_guard<shared>& guard, Es&&... es) = delete;
+template <typename... Es>
+task<unique_lock> attempt(mutex& m, Es&&... es);
 
 // first(task...) — run several tasks and return the result of the first one
 // that completes, wrapped in std::variant.
 template <typename... Ts>
-[[nodiscard]] task<std::variant<task_alternative_type_t<Ts>...>> first(Ts&&... ts);
+task<std::variant<task_alternative_type_t<Ts>...>> first(Ts&&... ts);
 
 // forward(t) — forward t’s resolution points into the current coroutine.
 template <typename T>
@@ -430,45 +441,16 @@ task<fd> udp_connect(std::string address);
 const std::error_category& getaddrinfo_error_category() noexcept;
 
 
-// mutex, mutex_event, unique_lock, shared_lock
+// mutex, unique_lock, shared_lock
 //    Event-driven mutual exclusion for coroutines. `mutex` provides exclusive
-//    or shared access to a resource controlled by task suspension. A task can
-//    `co_await mutex.lock()` to obtain the lock. The `unique_lock` and
-//    `shared_lock` classes are RAII wrappers resembling their standard
-//    counterparts. For instance:
+//    or shared access to a resource controlled by task suspension. A lock is
+//    always held through a guard: `unique_lock` and `shared_lock` are RAII
+//    wrappers resembling their standard counterparts. `mutex.lock()` returns
+//    a guard that owns the lock or has a place in line for it, and
+//    `co_await` on that guard waits until it owns the lock. For instance:
 //        cot::unique_lock guard(co_await mutex.lock());
 //    When that guard goes out of scope the mutex will automatically unlock.
-
-template <bool shared>
-struct locked_mutex_t {
-    mutex* m;
-};
-
-template <bool shared>
-class mutex_event {
-public:
-    using mutex_type = cotamer::mutex;
-
-    ~mutex_event() = default;
-    mutex_event(const mutex_event&) = default;
-    mutex_event(mutex_event&&) = default;
-    mutex_event& operator=(const mutex_event&) = default;
-    mutex_event& operator=(mutex_event&&) = default;
-
-    inline bool triggered() const noexcept;
-
-    inline mutex_type* mutex() const noexcept;
-    inline const detail::event_handle& handle() const& noexcept;
-    inline detail::event_handle&& handle() && noexcept;
-
-private:
-    friend class mutex;
-
-    mutex_type* m_;
-    detail::event_handle ep_;
-
-    inline mutex_event(mutex_type*);
-};
+//    `try_lock()` and `unlock()` are the only operations without a guard.
 
 class mutex {
 public:
@@ -479,11 +461,11 @@ public:
     mutex& operator=(mutex&&) = delete;
     inline ~mutex() = default;
 
-    [[nodiscard]] inline mutex_event<false> lock();
+    inline unique_lock lock();
     [[nodiscard]] inline bool try_lock();
     inline void unlock();
 
-    [[nodiscard]] inline mutex_event<true> lock_shared();
+    inline shared_lock lock_shared();
     [[nodiscard]] inline bool try_lock_shared();
     inline void unlock_shared();
 
@@ -504,40 +486,55 @@ private:
     inline latch_type latch();
     inline void unlatch(latch_type);
     inline bool allow(bool shared, latch_type) const noexcept;
-    inline bool waiter_shared(const detail::event_handle&) const noexcept;
     [[nodiscard]] inline latch_type notify_locked(latch_type);
-    void lock_impl(bool shared, detail::event_handle& ep);
+    uintptr_t lock_impl(bool shared, bool droppable);
     void unlock_impl(bool shared);
-    bool drop_request(uintptr_t pending);
+    bool drop_request(uintptr_t pending, int shared);
 
-    friend class unique_lock;
-    friend class shared_lock;
+    template <bool shared> inline mutex_guard<shared> lock_p();
+    template <bool shared> [[nodiscard]] inline bool try_lock_p();
+    template <bool shared> inline void unlock_p();
+
+    template <bool shared> friend class mutex_guard;
 };
 
 
 // unique_lock, shared_lock
-//    RAII lock guards for cotamer::mutex.
+//    RAII lock guards for cotamer::mutex. A guard owns the lock, has a place
+//    in line for it, or neither. `guard.lock()` gets in line and returns an
+//    event that triggers when the guard owns the lock; that request lasts as
+//    long as some copy of the event does. Destroying the guard unlocks the
+//    mutex or gives up the place in line. The event also triggers, without
+//    granting the lock, when the guard gives up its place or when the event
+//    is triggered by hand.
+//
+//    A mutex is thread-safe, but a guard is not: like `std::unique_lock`,
+//    use it from one thread at a time. The events `guard.lock()` returns are
+//    ordinary events and may be used from other threads, with one caveat. If
+//    the guard is awaited again (`co_await std::move(guard)` or `attempt`)
+//    just as another thread drops the last other copy of its event, the wait
+//    can end without the lock.
 
-class unique_lock {
+template <bool shared>
+class [[nodiscard]] mutex_guard {
 public:
     using mutex_type = cotamer::mutex;
 
-    unique_lock() noexcept = default;
-    inline unique_lock(mutex_type&, std::defer_lock_t) noexcept;
-    inline unique_lock(mutex_type&, std::try_to_lock_t) noexcept;
-    inline unique_lock(mutex_type&, std::adopt_lock_t) noexcept;
-    inline unique_lock(locked_mutex_t<false> token) noexcept;
-    inline unique_lock(unique_lock&&) noexcept;
-    inline unique_lock& operator=(unique_lock&&) noexcept;
-    unique_lock(const unique_lock&) = delete;
-    unique_lock& operator=(const unique_lock&) = delete;
-    inline ~unique_lock();
+    mutex_guard() noexcept = default;
+    inline mutex_guard(mutex_type&, std::defer_lock_t) noexcept;
+    inline mutex_guard(mutex_type&, std::try_to_lock_t) noexcept;
+    inline mutex_guard(mutex_type&, std::adopt_lock_t) noexcept;
+    inline mutex_guard(mutex_guard<shared>&&) noexcept;
+    inline mutex_guard<shared>& operator=(mutex_guard<shared>&&) noexcept;
+    mutex_guard(const mutex_guard<shared>&) = delete;
+    mutex_guard<shared>& operator=(const mutex_guard<shared>&) = delete;
+    inline ~mutex_guard();
 
-    [[nodiscard]] inline mutex_event<false> lock();
+    [[nodiscard]] inline event lock();
     [[nodiscard]] inline bool try_lock();
     inline void unlock();
 
-    inline void swap(unique_lock&) noexcept;
+    inline void swap(mutex_guard<shared>&) noexcept;
     inline mutex_type* release() noexcept;
 
     mutex_type* mutex() const noexcept { return m_; }
@@ -546,46 +543,21 @@ public:
 
 private:
     mutex_type* m_ = nullptr;
-    // 0: not owned; 1: directly owned; >1: an `event_body*`, owned if
-    // that body is triggered
-    uintptr_t pending_ = 0;
+    // 0: not owned; 1: owned; >1: an `event_body*` this guard holds a
+    // reference to, the guard's request in the mutex's queue: owned once the
+    // mutex grants it. See `resolve()`.
+    mutable uintptr_t pending_ = 0;
 
+    inline mutex_guard(mutex_type&, uintptr_t) noexcept;
+    inline void resolve() const noexcept;
     inline void reset() noexcept;
-};
+    inline void abandon() noexcept;
+    inline detail::event_handle lock_request(bool droppable);
 
-class shared_lock {
-public:
-    using mutex_type = cotamer::mutex;
-
-    shared_lock() noexcept = default;
-    inline shared_lock(mutex_type&, std::defer_lock_t) noexcept;
-    inline shared_lock(mutex_type&, std::try_to_lock_t) noexcept;
-    inline shared_lock(mutex_type&, std::adopt_lock_t) noexcept;
-    inline shared_lock(locked_mutex_t<true> token) noexcept;
-    inline shared_lock(shared_lock&& x) noexcept;
-    inline shared_lock& operator=(shared_lock&& x) noexcept;
-    shared_lock(const shared_lock&) = delete;
-    shared_lock& operator=(const shared_lock&) = delete;
-    inline ~shared_lock();
-
-    [[nodiscard]] inline mutex_event<true> lock();
-    [[nodiscard]] inline bool try_lock();
-    inline void unlock();
-
-    inline void swap(shared_lock&) noexcept;
-    inline mutex_type* release() noexcept;
-
-    mutex_type* mutex() const noexcept { return m_; }
-    inline bool owns_lock() const noexcept;
-    explicit operator bool() const noexcept { return owns_lock(); }
-
-private:
-    mutex_type* m_ = nullptr;
-    // 0: not owned; 1: directly owned; >1: an `event_body*`, owned if
-    // that body is triggered
-    uintptr_t pending_ = 0;
-
-    inline void reset() noexcept;
+    friend class cotamer::mutex;
+    friend struct detail::task_promise_base;
+    template <bool s, typename... Es>
+    friend task<mutex_guard<s>> detail::attempt_lock(mutex_guard<s>, Es&&...);
 };
 
 
@@ -644,8 +616,9 @@ inline std::string_view trim_hws(std::string_view s) noexcept;
 template <typename T> struct is_task : public std::false_type { };
 template <typename T> struct is_task<task<T>> : public std::true_type { };
 template <typename T> constexpr bool is_task_v = is_task<T>::value;
-inline constexpr bool is_task_value(const auto& v) {
-    return is_task_v<decltype(v)>;
+template <typename T>
+inline constexpr bool is_task_value(const T&) noexcept {
+    return is_task_v<T>;
 }
 template <typename T> concept task_type = is_task_v<T>;
 
