@@ -13,6 +13,9 @@
 #include <string>
 #include <sys/socket.h>
 #include <unistd.h>
+#if COTAMER_HAVE_NLOHMANN_JSON
+# include <nlohmann/json.hpp>
+#endif
 
 namespace cot = cotamer;
 using namespace std::chrono_literals;
@@ -1455,6 +1458,36 @@ cot::task<> test_hop_by_hop() {
                   "Content-Length: 5\r\n\r\nhello");
 }
 
+
+#if COTAMER_HAVE_NLOHMANN_JSON
+// TEST: body(json) serializes the JSON and adds `Content-Type:
+// application/json`, unless the message already has a Content-Type.
+cot::task<> test_json_body() {
+    nlohmann::json j = {{"answer", 42}};
+    cot::http_message m(200);
+    m.body(j);
+    assert(m.body() == "{\"answer\":42}");
+    assert(m.header("content-type") == "application/json");
+    auto out = co_await serialize(std::move(m));
+    assert(out == "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                  "Content-Length: 13\r\n\r\n{\"answer\":42}");
+
+    cot::http_message typed(200);
+    typed.header("Content-Type", "application/problem+json").body(j);
+    assert(typed.body() == "{\"answer\":42}");
+    assert(typed.header("content-type") == "application/problem+json");
+
+    // other `basic_json` types work too; strings are still not JSON
+    nlohmann::ordered_json oj = {{"z", 1}, {"a", 2}};
+    cot::http_message ordered(200);
+    ordered.body(oj);
+    assert(ordered.body() == "{\"z\":1,\"a\":2}");
+    cot::http_message plain(200);
+    plain.body("[1]");
+    assert(plain.body() == "[1]" && !plain.has_header("content-type"));
+}
+#endif
+
 int main(int argc, char* argv[]) {
     unsigned ran = 0;
     cot::set_clock(cot::clock::real_time);
@@ -1507,6 +1540,9 @@ int main(int argc, char* argv[]) {
     run("http_value_list", test_http_value_list);
     run("http_parameter_list", test_http_parameter_list);
     run("hop_by_hop", test_hop_by_hop);
+#if COTAMER_HAVE_NLOHMANN_JSON
+    run("json_body", test_json_body);
+#endif
 
     if (ran == 0) {
         std::print(std::cerr, "No matching tests\n");

@@ -2490,7 +2490,7 @@ inline std::string_view trim_hws(std::string_view s) noexcept {
 namespace detail {
 template <typename T>
 concept nlohmann_basic_json_type = requires {
-    typename T::template json_serializer<int>;
+    typename T::template json_serializer<int, void>;
 };
 }
 
