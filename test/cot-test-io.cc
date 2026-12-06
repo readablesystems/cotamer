@@ -2122,6 +2122,510 @@ void test_reset_rewait() {
 }
 
 
+// Helpers for the fd, byte transfer, and socket tests below
+
+static bool is_open(int fileno) {
+    return fcntl(fileno, F_GETFD, 0) >= 0;
+}
+
+static bool is_nonblocking(int fileno) {
+    int flags = fcntl(fileno, F_GETFL, 0);
+    assert(flags >= 0);
+    return (flags & O_NONBLOCK) != 0;
+}
+
+static void make_pipe(cot::fd& rfd, cot::fd& wfd) {
+    int piperaw[2];
+    int r = pipe(piperaw);
+    assert(r == 0);
+    (void) r;
+    rfd = cot::fd(piperaw[0]);
+    wfd = cot::fd(piperaw[1]);
+    cot::set_nonblocking(rfd);
+    cot::set_nonblocking(wfd);
+}
+
+static void make_socketpair(cot::fd& a, cot::fd& b) {
+    int sockraw[2];
+    int r = socketpair(AF_UNIX, SOCK_STREAM, 0, sockraw);
+    assert(r == 0);
+    (void) r;
+    a = cot::fd(sockraw[0]);
+    b = cot::fd(sockraw[1]);
+    cot::set_nonblocking(a);
+    cot::set_nonblocking(b);
+}
+
+// A string too large for a pipe or socket buffer, with recognizable contents
+static std::string big_string() {
+    std::string s(1 << 20, '\0');
+    for (size_t i = 0; i != s.size(); ++i) {
+        s[i] = 'a' + i % 26;
+    }
+    return s;
+}
+
+static cot::task<std::string> read_string(cot::fd f, size_t count) {
+    std::string s(count, '\0');
+    auto r = co_await cot::read(f, s.data(), count);
+    s.resize(r ? *r : 0);
+    co_return s;
+}
+
+static cot::task<std::string> recv_string(cot::fd f, size_t count) {
+    std::string s(count, '\0');
+    auto r = co_await cot::recv(f, s.data(), count, MSG_WAITALL);
+    s.resize(r ? *r : 0);
+    co_return s;
+}
+
+
+// TEST: a default fd is invalid; copies of an fd share one file descriptor,
+// which is closed when the last copy is destroyed or when any copy is
+// closed; set_nonblocking() takes an fd or a raw file descriptor
+cot::task<> test_fd_basics() {
+    cot::fd none;
+    assert(!none.valid() && !none);
+
+    int p[2];
+    assert(pipe(p) == 0);
+    assert(!is_nonblocking(p[0]) && !is_nonblocking(p[1]));
+    {
+        cot::fd rfd(p[0]);              // takes ownership
+        assert(rfd.valid() && rfd && rfd.fileno() == p[0]);
+        {
+            cot::fd rfd_copy = rfd;     // shares the same underlying fd
+            assert(rfd.fileno() == rfd_copy.fileno());
+            cot::set_nonblocking(rfd_copy);
+            assert(is_nonblocking(p[0]));
+        }
+        assert(is_open(p[0]));          // `rfd` remains
+    }
+    assert(!is_open(p[0]));             // last copy destroyed
+
+    cot::set_nonblocking(p[1]);
+    assert(is_nonblocking(p[1]));
+    cot::fd wfd(p[1]), wfd_copy = wfd;
+    wfd.close();
+    assert(!wfd.valid() && !wfd_copy.valid() && !is_open(p[1]));
+    std::cerr << "fd_basics: ok\n";
+    co_return;
+}
+
+// TEST: closing an fd triggers its outstanding readable, writable, and closed
+// events, whether it is closed with close(), by destroying its last copy, or
+// by destroying the task that owns it
+cot::task<> test_fd_close_triggers_events() {
+    for (int how = 0; how != 3; ++how) {
+        cot::fd a, b;
+        make_socketpair(a, b);
+        // fill `a`'s send buffer, so `a` is neither readable nor writable
+        char buf[4096] = {};
+        while (::write(a.fileno(), buf, sizeof(buf)) > 0) {
+        }
+        assert(errno == EAGAIN || errno == EWOULDBLOCK);
+
+        cot::event rev = cot::readable(a), wev = cot::writable(a),
+            cev = cot::closed(a);
+        co_await cot::after(10ms);      // let the loop register `a`
+        assert(!rev.triggered() && !wev.triggered() && !cev.triggered());
+
+        if (how == 0) {
+            a.close();
+        } else if (how == 1) {
+            a = cot::fd();
+        } else {
+            auto owner = [](cot::fd) -> cot::task<> {
+                co_await cot::after(1h);
+            }(std::move(a));
+            assert(!owner.done() && !rev.triggered());
+        }
+        co_await cot::any(cot::all(rev, wev, cev), cot::after(1s));
+        assert(rev.triggered() && wev.triggered() && cev.triggered());
+    }
+    std::cerr << "fd_close_triggers_events: ok\n";
+}
+
+// TEST: read() and write() loop until all bytes are transferred, or
+// end-of-file; read_once() and write_once() return after the first transfer;
+// writev() writes all its buffers; errors come back as error codes
+cot::task<> test_byte_transfer() {
+    cot::fd rfd, wfd;
+    make_pipe(rfd, wfd);
+
+    // read_once() returns what has arrived; read() waits for the rest
+    auto slow_writer = [](cot::fd wfd) -> cot::task<> {
+        for (const char* part : {"abc", "def", "ghij"}) {
+            auto r = co_await cot::write(wfd, part, strlen(part));
+            assert(r && *r == strlen(part));
+            co_await cot::after(10ms);
+        }
+    };
+    auto slow = slow_writer(wfd);
+    char buf[64] = {};
+    cot::ioresult r = co_await cot::read_once(rfd, buf, 10);
+    assert(r && *r == 3);
+    r = co_await cot::read(rfd, buf + 3, 7);
+    assert(r && *r == 7 && std::string_view(buf, 10) == "abcdefghij");
+    co_await slow;
+
+    // write_once() writes what fits; on a full pipe it waits, then again
+    // writes what fits
+    std::string big = big_string();
+    auto n1 = co_await cot::write_once(wfd, big.data(), big.size());
+    assert(n1 && *n1 > 0 && *n1 < big.size());
+    auto once = cot::write_once(wfd, big.data(), big.size());
+    co_await cot::after(10ms);
+    assert(!once.done());
+    assert(co_await read_string(rfd, *n1) == big.substr(0, *n1));
+    auto n2 = co_await once;
+    assert(n2 && *n2 > 0 && *n2 < big.size());
+
+    // write() waits as often as it takes to write everything
+    auto all = cot::write(wfd, big.data(), big.size());
+    co_await cot::after(10ms);
+    assert(!all.done());
+    auto rest = read_string(rfd, *n2 + big.size());
+    r = co_await all;
+    assert(r && *r == big.size());
+    assert(co_await rest == big.substr(0, *n2) + big);
+
+    // writev() writes every buffer, in order
+    std::string s1(300000, 'x'), s2("-middle-"), s3(300000, 'z');
+    iovec iov[3] = {{s1.data(), s1.size()}, {s2.data(), s2.size()},
+                    {s3.data(), s3.size()}};
+    rest = read_string(rfd, s1.size() + s2.size() + s3.size());
+    r = co_await cot::writev(wfd, iov, 3);
+    assert(r && *r == s1.size() + s2.size() + s3.size());
+    assert(co_await rest == s1 + s2 + s3);
+
+    // serious errors are returned, not thrown
+    r = co_await cot::write(rfd, "x", 1);       // the pipe's read end
+    assert(!r && r.error().value() == EBADF);
+    r = co_await cot::read(wfd, buf, 1);        // its write end
+    assert(!r && r.error().value() == EBADF);
+    r = co_await cot::write_once(rfd, "x", 1);
+    assert(!r && r.error().value() == EBADF);
+    r = co_await cot::read_once(wfd, buf, 1);
+    assert(!r && r.error().value() == EBADF);
+
+    // read() stops at end-of-file with a short count
+    assert(::write(wfd.fileno(), "xy", 2) == 2);
+    wfd.close();
+    r = co_await cot::read(rfd, buf, 10);
+    assert(r && *r == 2);
+    r = co_await cot::read(rfd, buf, 10);
+    assert(r && *r == 0);
+    std::cerr << "byte_transfer: ok\n";
+}
+
+// TEST: recv() and send() return after the first transfer; MSG_WAITALL,
+// send_all(), and sendv_all() loop until all bytes are transferred; send()
+// to a peer that has shut down returns an error, or a short count if some
+// bytes were sent first, rather than raising SIGPIPE
+cot::task<> test_send_recv() {
+    cot::fd a, b;
+    make_socketpair(a, b);
+
+    // recv() returns what has arrived; MSG_WAITALL waits for the rest
+    auto slow_sender = [](cot::fd f) -> cot::task<> {
+        for (const char* part : {"abc", "def", "ghij"}) {
+            auto r = co_await cot::send(f, part, strlen(part));
+            assert(r && *r == strlen(part));
+            co_await cot::after(10ms);
+        }
+    };
+    auto slow = slow_sender(a);
+    char buf[64] = {};
+    cot::ioresult r = co_await cot::recv(b, buf, 10);
+    assert(r && *r == 3);
+    r = co_await cot::recv(b, buf + 3, 7, MSG_WAITALL);
+    assert(r && *r == 7 && std::string_view(buf, 10) == "abcdefghij");
+    co_await slow;
+
+    // send() sends what fits; send_all() sends everything
+    std::string big = big_string();
+    auto n1 = co_await cot::send(a, big.data(), big.size());
+    assert(n1 && *n1 > 0 && *n1 < big.size());
+    auto all = cot::send_all(a, big.data(), big.size());
+    co_await cot::after(10ms);
+    assert(!all.done());
+    auto rest = recv_string(b, *n1 + big.size());
+    r = co_await all;
+    assert(r && *r == big.size());
+    assert(co_await rest == big.substr(0, *n1) + big);
+
+    // sendv() and sendv_all() gather several buffers
+    char hel[] = "hel", lo[] = "lo";
+    iovec small[2] = {{hel, 3}, {lo, 2}};
+    r = co_await cot::sendv(a, small, 2);
+    assert(r && *r == 5);
+    assert(co_await recv_string(b, 5) == "hello");
+    std::string s1(300000, 'x'), s2("-middle-"), s3(300000, 'z');
+    iovec iov[3] = {{s1.data(), s1.size()}, {s2.data(), s2.size()},
+                    {s3.data(), s3.size()}};
+    rest = recv_string(b, s1.size() + s2.size() + s3.size());
+    r = co_await cot::sendv_all(a, iov, 3);
+    assert(r && *r == s1.size() + s2.size() + s3.size());
+    assert(co_await rest == s1 + s2 + s3);
+
+    // sendmsg() and recvmsg() take a msghdr
+    msghdr out{};
+    out.msg_iov = small;
+    out.msg_iovlen = 2;
+    r = co_await cot::sendmsg(a, &out, 0);
+    assert(r && *r == 5);
+    char in1[2], in2[3];
+    iovec in_iov[2] = {{in1, 2}, {in2, 3}};
+    msghdr in{};
+    in.msg_iov = in_iov;
+    in.msg_iovlen = 2;
+    r = co_await cot::recvmsg(b, &in, MSG_WAITALL);
+    assert(r && *r == 5);
+    assert(std::string_view(in1, 2) == "he" && std::string_view(in2, 3) == "llo");
+
+    // the peer shuts down after some bytes were sent: short count
+    auto read_some_then_close = [](cot::fd f) -> cot::task<> {
+        char buf[100];
+        auto r = co_await cot::recv(f, buf, sizeof(buf));
+        assert(r && *r > 0);
+        f.close();
+    };
+    auto closer = read_some_then_close(b);
+    r = co_await cot::send_all(a, big.data(), big.size());
+    assert(r && *r > 0 && *r < big.size());
+    assert(closer.done());
+
+    // the peer has shut down: error
+    r = co_await cot::send(a, "x", 1);
+    assert(!r && r.error().value() == EPIPE);
+    std::cerr << "send_recv: ok\n";
+}
+
+// TEST: connect() and accept() on sockets made by hand. accept() waits for a
+// connection and returns it as a nonblocking fd; both throw
+// std::system_error on serious errors.
+cot::task<> test_connect_accept() {
+    auto tcp_socket = [] {
+        int fileno = socket(AF_INET, SOCK_STREAM, 0);
+        assert(fileno >= 0);
+        cot::set_nonblocking(fileno);
+        return cot::fd(fileno);
+    };
+    sockaddr_in sin{};
+    sin.sin_family = AF_INET;
+    sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    auto addr = reinterpret_cast<sockaddr*>(&sin);
+
+    cot::fd lfd = tcp_socket();
+    int r = bind(lfd.fileno(), addr, sizeof(sin));
+    assert(r == 0);
+    r = listen(lfd.fileno(), 5);
+    assert(r == 0);
+    sin.sin_port = htons(local_port(lfd.fileno()));
+
+    auto accepting = cot::accept(lfd);
+    co_await cot::after(10ms);
+    assert(!accepting.done());          // no connection request yet
+    cot::fd cfd = tcp_socket();
+    co_await cot::connect(cfd, addr, sizeof(sin));
+    cot::fd afd = co_await accepting;
+    assert(afd.valid() && is_nonblocking(afd.fileno()));
+    assert(peer_port(afd.fileno()) == local_port(cfd.fileno()));
+
+    auto n = co_await cot::send(cfd, "hi", 2);
+    assert(n && *n == 2);
+    char buf[8];
+    n = co_await cot::recv(afd, buf, sizeof(buf));
+    assert(n && std::string_view(buf, *n) == "hi");
+
+    // nothing listens on the port any more
+    lfd.close();
+    std::error_code ec;
+    try {
+        co_await cot::connect(tcp_socket(), addr, sizeof(sin));
+    } catch (const std::system_error& e) {
+        ec = e.code();
+    }
+    assert(ec == std::errc::connection_refused);
+
+    // the listening fd is closed
+    ec.clear();
+    try {
+        (void) co_await cot::accept(lfd);
+    } catch (const std::system_error& e) {
+        ec = e.code();
+    }
+    assert(ec == std::errc::bad_file_descriptor);
+    std::cerr << "connect_accept: ok\n";
+}
+
+// TEST: fds returned by the I/O helpers are nonblocking; tcp_connect and
+// tcp_accept set TCP_NODELAY; failures other than name resolution throw
+// std::system_error with an errno code
+static bool is_nodelay(const cot::fd& f) {
+    int flag = 0;
+    socklen_t len = sizeof(flag);
+    int r = getsockopt(f.fileno(), IPPROTO_TCP, TCP_NODELAY, &flag, &len);
+    assert(r == 0);
+    (void) r;
+    return flag != 0;
+}
+
+cot::task<> test_socket_helpers() {
+    auto address = [](const cot::fd& f) {
+        return "127.0.0.1:" + std::to_string(local_port(f.fileno()));
+    };
+    auto lfd = co_await cot::tcp_listen("127.0.0.1:0");
+    auto cfd = co_await cot::tcp_connect(address(lfd));
+    auto afd = co_await cot::tcp_accept(lfd);
+    auto cfd2 = co_await cot::tcp_connect(address(lfd));
+    auto afd2 = co_await cot::accept(lfd);
+    auto lfds = co_await cot::tcp_listen_all("127.0.0.1:0");
+    auto ufd = co_await cot::udp_listen("127.0.0.1:0");
+    auto ucfd = co_await cot::udp_connect(address(ufd));
+    auto ufds = co_await cot::udp_listen_all("127.0.0.1:0");
+    assert(!lfds.empty() && !ufds.empty());
+    for (auto* f : {&lfd, &cfd, &afd, &cfd2, &afd2, &lfds[0], &ufd, &ucfd, &ufds[0]}) {
+        assert(f->valid() && is_nonblocking(f->fileno()));
+    }
+    assert(is_nodelay(cfd) && is_nodelay(afd));
+
+    // the port is taken
+    std::error_code ec;
+    try {
+        co_await cot::tcp_listen(address(lfd));
+    } catch (const std::system_error& e) {
+        ec = e.code();
+    }
+    assert(ec == std::errc::address_in_use);
+
+    // nothing listens on the port any more
+    std::string old_address = address(lfd);
+    lfd.close();
+    ec.clear();
+    try {
+        co_await cot::tcp_connect(old_address);
+    } catch (const std::system_error& e) {
+        ec = e.code();
+    }
+    assert(ec == std::errc::connection_refused);
+    std::cerr << "socket_helpers: ok\n";
+}
+
+// TEST: the manual's TCP echo server and client, which use tcp_listen,
+// tcp_accept, tcp_connect, recv, and send_all
+static cot::task<> echo_connection(cot::fd f) {
+    while (true) {
+        char buf[4096];
+        auto n = co_await cot::recv(f, buf, sizeof(buf));
+        if (!n || *n == 0) {
+            break;
+        }
+        co_await cot::send_all(f, buf, *n);
+    }
+}
+
+static cot::task<> echo_server(cot::fd lfd) {
+    while (true) {
+        auto cfd = co_await cot::tcp_accept(lfd);
+        echo_connection(std::move(cfd)).detach();
+    }
+}
+
+static cot::task<std::string> echo_client(std::string address, std::string message) {
+    auto f = co_await cot::tcp_connect(address);
+    co_await cot::send_all(f, message.data(), message.size());
+    std::string reply(message.size(), '\0');
+    auto n = co_await cot::recv(f, reply.data(), reply.size(), MSG_WAITALL);
+    reply.resize(n ? *n : 0);
+    co_return reply;
+}
+
+cot::task<> test_tcp_echo_recv_send() {
+    auto lfd = co_await cot::tcp_listen("127.0.0.1:0");
+    std::string address = "127.0.0.1:" + std::to_string(local_port(lfd.fileno()));
+    auto server = echo_server(lfd);
+
+    // two clients at once; the server echoes the longer message in pieces
+    std::string longer = big_string().substr(0, 20000);
+    auto c1 = echo_client(address, longer);
+    auto c2 = echo_client(address, "hello");
+    assert(co_await c2 == "hello");
+    assert(co_await c1 == longer);
+    std::cerr << "tcp_echo_recv_send: ok\n";
+}
+
+// TEST: UDP. Each recvfrom() returns one whole datagram and its sender's
+// address, and sendto() sends a reply there; a udp_connect() socket uses
+// plain send() and recv().
+cot::task<> test_udp_echo() {
+    auto sock = co_await cot::udp_listen("127.0.0.1:0");
+    auto client = co_await cot::udp_connect(
+        "127.0.0.1:" + std::to_string(local_port(sock.fileno())));
+
+    // two datagrams are waiting before the server reads either
+    auto n = co_await cot::send(client, "hello", 5);
+    assert(n && *n == 5);
+    n = co_await cot::send(client, "udp", 3);
+    assert(n && *n == 3);
+
+    char buf[2048];
+    for (std::string_view expected : {"hello", "udp"}) {
+        sockaddr_storage src{};
+        socklen_t srclen = sizeof(src);
+        n = co_await cot::recvfrom(sock, buf, sizeof(buf),
+                                   reinterpret_cast<sockaddr*>(&src), &srclen);
+        assert(n && std::string_view(buf, *n) == expected);
+        assert(src.ss_family == AF_INET && srclen == sizeof(sockaddr_in));
+        assert(ntohs(reinterpret_cast<sockaddr_in*>(&src)->sin_port)
+               == local_port(client.fileno()));
+        n = co_await cot::sendto(sock, buf, *n,
+                                 reinterpret_cast<sockaddr*>(&src), srclen);
+        assert(n && *n == expected.size());
+    }
+    for (std::string_view expected : {"hello", "udp"}) {
+        n = co_await cot::recv(client, buf, sizeof(buf));
+        assert(n && std::string_view(buf, *n) == expected);
+    }
+
+    // udp_listen_all reports errors as udp_listen does
+    std::error_code ec;
+    try {
+        co_await cot::udp_listen_all("no-port");
+    } catch (const std::system_error& e) {
+        ec = e.code();
+    }
+    assert(ec.category() == cot::getaddrinfo_error_category());
+    assert(ec.value() == EAI_NONAME);
+    std::cerr << "udp_echo: ok\n";
+}
+
+// TEST: poll() doesn't block, even in real time with only a distant timer and
+// an idle fd to wait for; it returns true while that work is outstanding
+void test_poll_nonblocking() {
+    cot::reset();
+    cot::fd rfd, wfd;
+    make_pipe(rfd, wfd);
+    auto waiter = [](cot::fd rfd) -> cot::task<> {
+        co_await cot::any(cot::readable(rfd), cot::after(1h));
+    };
+    auto t = waiter(rfd);
+
+    auto start = std::chrono::steady_clock::now();
+    for (int i = 0; i != 3; ++i) {
+        assert(cot::poll());
+        assert(!t.done());
+    }
+    assert(::write(wfd.fileno(), "x", 1) == 1);
+    while (cot::poll()) {
+    }
+    assert(t.done());
+    assert(std::chrono::steady_clock::now() - start < 10s);
+    std::cerr << "poll_nonblocking: ok\n";
+}
+
+
 int main(int argc, char* argv[]) {
     unsigned ran = 0;
     cot::set_clock(cot::clock::real_time);
@@ -2174,6 +2678,14 @@ int main(int argc, char* argv[]) {
     run("at_signal", test_at_signal);
     run("at_signal_independent", test_at_signal_independent);
     run("at_signal_bad", test_at_signal_bad);
+    run("fd_basics", test_fd_basics);
+    run("fd_close_triggers_events", test_fd_close_triggers_events);
+    run("byte_transfer", test_byte_transfer);
+    run("send_recv", test_send_recv);
+    run("connect_accept", test_connect_accept);
+    run("socket_helpers", test_socket_helpers);
+    run("tcp_echo_recv_send", test_tcp_echo_recv_send);
+    run("udp_echo", test_udp_echo);
 
     // Cross-thread wake tests use their own threads and drivers
     auto run_threaded = [&](const char* name, auto fn) {
@@ -2205,6 +2717,7 @@ int main(int argc, char* argv[]) {
     run_threaded("at_signal_other_thread", test_at_signal_other_thread);
     run_threaded("at_signal_weak", test_at_signal_weak);
     run_threaded("reset_rewait", test_reset_rewait);
+    run_threaded("poll_nonblocking", test_poll_nonblocking);
 
     if (ran == 0) {
         std::print(std::cerr, "No matching tests\n");

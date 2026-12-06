@@ -6,6 +6,7 @@
 #include <optional>
 #include <thread>
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <vector>
 
@@ -1248,6 +1249,107 @@ void test_user_flags_vs_lock() {
     std::cerr << "user_flags_vs_lock: ok\n";
 }
 
+// TEST: an event constructed on one thread, awaited on a second, and
+// triggered by a third. The awaiting driver cannot tell that the event will
+// trigger, so its loop() returns at once unless something keeps it running:
+// a driver_guard, until the guarded coroutine has run, or keepalive(), until
+// the event has triggered.
+void test_driver_guard_keepalive() {
+    for (bool use_guard : {true, false}) {
+        cot::event ev;
+        std::atomic<int> phase{0};
+
+        std::thread waiter([&] {
+            auto unguarded = [](cot::event e) -> cot::task<> {
+                co_await e;
+            };
+            auto guarded = [](cot::event e) -> cot::task<> {
+                cot::driver_guard guard;
+                co_await e;
+            };
+
+            cot::event never;
+            auto t0 = unguarded(never);
+            cot::loop();                // nothing to wait for
+            assert(!t0.done());
+
+            if (!use_guard) {
+                cot::keepalive(ev);
+            }
+            auto t = use_guard ? guarded(ev) : unguarded(ev);
+            assert(cot::poll());        // outstanding work
+            phase.store(1, std::memory_order_release);
+            cot::loop();
+            assert(ev.triggered());
+            assert(t.done() || !use_guard);
+
+            // let the trigger finish with this driver before it goes away
+            while (phase.load(std::memory_order_acquire) < 2) {
+                std::this_thread::yield();
+            }
+            cot::loop();
+            assert(t.done());
+        });
+
+        std::thread trigger([&] {
+            while (phase.load(std::memory_order_acquire) < 1) {
+                std::this_thread::yield();
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            ev.trigger();
+            phase.store(2, std::memory_order_release);
+        });
+
+        waiter.join();
+        trigger.join();
+    }
+    std::cerr << "driver_guard_keepalive: ok\n";
+}
+
+// TEST: the manual's nonblocking_stat(): a coroutine waits, under a
+// driver_guard, for a result that another thread computes
+static cot::task<struct stat> nonblocking_stat(std::string path) {
+    // receive return value from thread
+    // (The shared_ptr avoids undefined behavior if the coroutine is cancelled
+    // while the thread is still running.)
+    struct result_struct { struct stat st; int status; int err; };
+    auto result = std::make_shared<result_struct>();
+
+    cot::event notifier;           // communicate from thread to coroutine
+    std::thread([=] () mutable {
+        result->status = stat(path.c_str(), &result->st);
+        result->err = errno;
+        notifier.trigger();
+    }).detach();
+
+    cot::driver_guard guard;       // prevent early exit from event loop
+    co_await notifier;             // coroutine waits for thread
+
+    if (result->status != 0) {
+        throw std::system_error(result->err, std::generic_category());
+    }
+    co_return result->st;
+}
+
+void test_nonblocking_stat() {
+    bool is_dir = false;
+    std::error_code ec;
+    auto fn = [&]() -> cot::task<> {
+        struct stat st = co_await nonblocking_stat("/");
+        is_dir = S_ISDIR(st.st_mode);
+        try {
+            (void) co_await nonblocking_stat("/nonexistent/cotamer-test");
+        } catch (const std::system_error& e) {
+            ec = e.code();
+        }
+    };
+    auto t = fn();
+    cot::loop();
+    assert(t.done() && is_dir);
+    assert(ec == std::errc::no_such_file_or_directory);
+    std::cerr << "nonblocking_stat: ok\n";
+}
+
 int main(int argc, char* argv[]) {
     unsigned ran = 0;
 
@@ -1287,6 +1389,8 @@ int main(int argc, char* argv[]) {
     run("torture_mutex", test_torture_mutex);
     run("torture_mutex_trylock", test_torture_mutex_trylock);
     run("thread_event_empty", test_thread_event_empty);
+    run("driver_guard_keepalive", test_driver_guard_keepalive);
+    run("nonblocking_stat", test_nonblocking_stat);
 
     if (ran == 0) {
         std::print(std::cerr, "No matching tests\n");

@@ -1458,6 +1458,69 @@ cot::task<> test_hop_by_hop() {
                   "Content-Length: 5\r\n\r\nhello");
 }
 
+// TEST: A client parser constructed with a host adds a Host header to each
+// request it sends.
+cot::task<> test_host_header() {
+    cot::fd a, b;
+    make_socketpair(a, b);
+    cot::http_parser client(std::move(a), cot::http_parser::client, "example.com");
+    cot::http_parser server(std::move(b), cot::http_parser::server);
+    for (auto url : {"/robots.txt", "/second"}) {
+        (void) co_await client.send_request(cot::http_message(HTTP_GET, url));
+        auto req = co_await cot::attempt(server.receive(), cot::after(1s));
+        assert(req && req->ok() && req->url() == url);
+        assert(req->header("host") == "example.com");
+    }
+}
+
+
+// The server loop from COTAMERIO.md
+static cot::task<> http_connection(cot::fd cfd) {
+    cot::http_parser hp(std::move(cfd), cot::http_parser::server);
+    do {
+        auto req = co_await hp.receive();
+        if (!hp.ok()) {
+            break;                                 // peer closed or parse error
+        }
+        cot::http_message res;
+        res.status_code(200)
+            .header("Content-Type", "text/plain")
+            .body(std::format("you asked for {}\n", req.url()));
+        co_await hp.send(std::move(res));
+    } while (hp.should_keep_alive());
+}
+
+// TEST: The manual's server loop answers every request on a keep-alive
+// connection, and ends when a request asks to close the connection or the
+// peer closes it. The client claims each response with its ticket.
+cot::task<> test_server_loop() {
+    for (bool close_header : {true, false}) {
+        cot::fd a, b;
+        make_socketpair(a, b);
+        auto server = http_connection(std::move(a));
+        {
+            cot::http_parser hp(std::move(b), cot::http_parser::client, "x");
+            for (auto url : {"/first", "/second"}) {
+                auto ticket = co_await hp.send_request(cot::http_message(HTTP_GET, url));
+                auto res = co_await cot::attempt(hp.receive(std::move(ticket)), cot::after(1s));
+                assert(res && res->ok() && res->status_code() == 200);
+                assert(res->header("content-type") == "text/plain");
+                assert(res->body() == std::format("you asked for {}\n", url));
+                assert(hp.should_keep_alive() && !server.done());
+            }
+            if (close_header) {
+                cot::http_message last(HTTP_GET, "/last");
+                last.header("Connection", "close");
+                auto ticket = co_await hp.send_request(std::move(last));
+                auto res = co_await cot::attempt(hp.receive(std::move(ticket)), cot::after(1s));
+                assert(res && res->ok() && res->body() == "you asked for /last\n");
+            }
+        }
+        co_await cot::any(server.resolution(), cot::after(1s));
+        assert(server.done());
+    }
+}
+
 
 #if COTAMER_HAVE_NLOHMANN_JSON
 // TEST: body(json) serializes the JSON and adds `Content-Type:
@@ -1487,6 +1550,134 @@ cot::task<> test_json_body() {
     assert(plain.body() == "[1]" && !plain.has_header("content-type"));
 }
 #endif
+
+
+// TEST: A chunked message's trailers are received as ordinary headers.
+cot::task<> test_trailers() {
+    auto r = co_await parse("POST /x HTTP/1.1\r\nHost: x\r\n"
+                            "Transfer-Encoding: chunked\r\nTrailer: X-Checksum\r\n\r\n"
+                            "5\r\nhello\r\n0\r\nX-Checksum: abc123\r\n\r\n");
+    assert(r.body() == "hello");
+    assert(r.has_header("x-checksum") && r.header("x-checksum") == "abc123");
+
+    r = co_await parse("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+                       "3\r\nabc\r\n0\r\nX-After: 1\r\n\r\n", true);
+    assert(r.body() == "abc" && r.header("x-after") == "1");
+}
+
+
+// TEST: Default limits. A limit failure sets error() to HPE_USER; the failed
+// parser cannot receive more messages and should_keep_alive() is false, but
+// the server can still send an error response. duration::max() disables the
+// receive timeout.
+cot::task<> test_limit_failure() {
+    using ft = cot::http_parser::failure_type;
+    cot::fd a, b;
+    make_socketpair(a, b);
+    cot::http_parser hp(std::move(a), cot::http_parser::server);
+    assert(hp.max_header_size() == 64 * 1024);
+    assert(hp.max_body_size() == 16 * 1024 * 1024);
+    assert(hp.receive_timeout() == 60s);
+
+    hp.set_max_body_size(100);
+    std::string wire = "POST /big HTTP/1.1\r\nHost: x\r\nContent-Length: 1000\r\n\r\n"
+        + std::string(1000, 'x') + "GET /next HTTP/1.1\r\nHost: x\r\n\r\n";
+    ssize_t nw = ::write(b.fileno(), wire.data(), wire.size());
+    assert(nw == ssize_t(wire.size()));
+    (void) nw;
+    auto req = co_await hp.receive();
+    assert(!req.ok() && !hp.ok());
+    assert(hp.error() == HPE_USER && hp.failure() == ft::body_too_large);
+    assert(!hp.should_keep_alive());
+
+    // the manual's response to the failure
+    if (hp.failure() == cot::http_parser::failure_type::body_too_large) {
+        co_await hp.send(cot::http_message(413).header("Connection", "close"));
+    }
+    char buf[1024];
+    auto n = co_await cot::recv(b, buf, sizeof(buf));
+    assert(n && std::string_view(buf, *n).starts_with("HTTP/1.1 413 "));
+    assert(std::string_view(buf, *n).find("Connection: close\r\n") != std::string_view::npos);
+
+    // the request that followed is never received
+    auto r = co_await cot::attempt(hp.receive(), cot::after(1s));
+    assert(r && !r->ok() && hp.failure() == ft::body_too_large);
+
+    // the other limits also report HPE_USER
+    {
+        cot::fd c, d;
+        make_socketpair(c, d);
+        cot::http_parser hp2(std::move(c), cot::http_parser::server);
+        hp2.set_max_header_size(64);
+        wire = "GET / HTTP/1.1\r\nX-Long: " + std::string(200, 'x') + "\r\n\r\n";
+        nw = ::write(d.fileno(), wire.data(), wire.size());
+        assert(nw == ssize_t(wire.size()));
+        req = co_await hp2.receive();
+        assert(!req.ok() && hp2.error() == HPE_USER);
+        assert(hp2.failure() == ft::header_too_large && !hp2.should_keep_alive());
+    }
+    cot::fd c, d;
+    make_socketpair(c, d);
+    cot::http_parser hp3(std::move(c), cot::http_parser::server);
+    hp3.set_receive_timeout(20ms);
+    req = co_await hp3.receive();
+    assert(!req.ok() && hp3.error() == HPE_USER);
+    assert(hp3.failure() == ft::timeout && !hp3.should_keep_alive());
+
+    // no timeout
+    cot::fd e, f;
+    make_socketpair(e, f);
+    cot::http_parser hp4(std::move(e), cot::http_parser::server);
+    hp4.set_receive_timeout(20ms).set_receive_timeout(cot::duration::max());
+    r = co_await cot::attempt(hp4.receive(), cot::after(100ms));
+    assert(!r && hp4.ok() && hp4.failure() == ft::none);
+}
+
+
+// TEST: A server accepts an upgrade by responding 101, then continues with
+// the new protocol using take_file() and the bytes in receive_buffer().
+cot::task<> test_upgrade_take_file() {
+    cot::fd a, b;
+    make_socketpair(a, b);
+    cot::http_parser hp(std::move(a), cot::http_parser::server);
+    std::string wire = "GET /chat HTTP/1.1\r\nHost: x\r\n"
+        "Connection: Upgrade\r\nUpgrade: echo\r\n\r\nping";
+    ssize_t nw = ::write(b.fileno(), wire.data(), wire.size());
+    assert(nw == ssize_t(wire.size()));
+    (void) nw;
+    auto req = co_await hp.receive();
+    assert(hp.ok() && req.upgrade());
+
+    cot::http_message res(101);
+    res.header("Connection", "Upgrade").header("Upgrade", "echo");
+    co_await hp.send(std::move(res));
+    std::string early = hp.receive_buffer();
+    assert(early == "ping");
+    cot::fd f = hp.take_file();
+    assert(f.valid() && !hp.file().valid());
+
+    // the new protocol echoes what it receives
+    co_await cot::send_all(f, early.data(), early.size());
+    f.close();
+    auto out = co_await read_all(std::move(b));
+    assert(out == "HTTP/1.1 101 Switching Protocols\r\n"
+                  "Connection: Upgrade\r\nUpgrade: echo\r\n\r\nping");
+}
+
+
+// TEST: A body built with append_body() is sent with a matching
+// Content-Length. A URL that contains a tab is rejected.
+cot::task<> test_append_body() {
+    cot::http_message m(200);
+    m.append_body("hello, ").append_body("world");
+    assert(m.body() == "hello, world");
+    auto out = co_await serialize(std::move(m));
+    assert(out == "HTTP/1.1 200 OK\r\nContent-Length: 12\r\n\r\nhello, world");
+
+    cot::http_message req(HTTP_GET, "/a\tb");
+    assert(co_await task_throws_invalid_argument(serialize(std::move(req), true)));
+}
+
 
 int main(int argc, char* argv[]) {
     unsigned ran = 0;
@@ -1540,6 +1731,12 @@ int main(int argc, char* argv[]) {
     run("http_value_list", test_http_value_list);
     run("http_parameter_list", test_http_parameter_list);
     run("hop_by_hop", test_hop_by_hop);
+    run("host_header", test_host_header);
+    run("server_loop", test_server_loop);
+    run("trailers", test_trailers);
+    run("limit_failure", test_limit_failure);
+    run("upgrade_take_file", test_upgrade_take_file);
+    run("append_body", test_append_body);
 #if COTAMER_HAVE_NLOHMANN_JSON
     run("json_body", test_json_body);
 #endif

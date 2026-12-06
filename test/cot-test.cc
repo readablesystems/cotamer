@@ -2841,6 +2841,357 @@ cot::task<> test_empty_task() {
     std::cerr << "test_empty_task: ok\n";
 }
 
+// TEST: events that trigger at the same logical time run their waiters in
+// the order the events were registered: asap() events first, then timers by
+// expiration time
+cot::task<> test_event_order() {
+    std::vector<int> order;
+    auto awaiter = [&](int n, cot::event e) -> cot::task<> {
+        co_await e;
+        order.push_back(n);
+    };
+    auto t0 = awaiter(0, cot::asap());
+    auto t1 = awaiter(1, cot::asap());
+    auto t2 = awaiter(2, cot::after(5ms));
+    auto t3 = awaiter(3, cot::after(10ms));
+    auto t4 = awaiter(4, cot::after(10ms));
+    auto t5 = awaiter(5, cot::after(5ms));     // earlier expiration time
+    co_await cot::after(1s);
+    assert((order == std::vector<int>{0, 1, 2, 5, 3, 4}));
+    std::cerr << "test_event_order: ok\n";
+}
+
+// TEST: copies of an event share one underlying occurrence, which
+// `operator==` compares; `event{nullptr}` is already triggered; `arm()`
+// replaces a triggered event with a fresh one, leaves an untriggered event
+// alone, and returns the event it was called on
+cot::task<> test_event_copies_arm() {
+    cot::event e;
+    cot::event e_copy = e;
+    assert(e == e_copy);
+    assert(e != cot::event());          // a new event is a new occurrence
+    assert(!e.triggered() && !e_copy.triggered());
+
+    // arm() on an untriggered event changes nothing
+    cot::event& armed = e.arm();
+    assert(&armed == &e && e == e_copy && !e.triggered());
+
+    e.trigger();
+    assert(e.triggered() && e_copy.triggered());
+    e_copy.trigger();                   // events are one-shot
+    assert(e.triggered() && e_copy.triggered() && e == e_copy);
+
+    // arm() on a triggered event rearms `e`, not its copies
+    cot::event& rearmed = e.arm();
+    assert(&rearmed == &e && e != e_copy);
+    assert(!e.triggered() && e_copy.triggered());
+
+    cot::event pre{nullptr};
+    assert(pre.triggered());
+    std::cerr << "test_event_copies_arm: ok\n";
+    co_return;
+}
+
+// TEST: a driver's virtual clock starts at a fixed timestamp and jumps
+// forward to the next timer; at() triggers at an absolute time
+cot::task<> test_virtual_clock() {
+    cot::system_time_point morning
+        = std::chrono::sys_days{2021y / 10 / 12} + 20h + 21min + 9s;
+    assert(cot::now() == morning);
+    co_await cot::after(10000h);
+    cot::system_time_point evening
+        = std::chrono::sys_days{2022y / 12 / 3} + 12h + 21min + 9s;
+    assert(std::chrono::floor<std::chrono::seconds>(cot::now()) == evening);
+
+    cot::system_time_point t1 = cot::now() + 2h;
+    co_await cot::at(t1);
+    assert(cot::now() >= t1 && cot::now() - t1 < 1min);
+    cot::steady_time_point t2 = cot::steady_now() + 3h;
+    co_await cot::at(t2);
+    assert(cot::steady_now() >= t2 && cot::steady_now() - t2 < 1min);
+    assert(cot::now() - evening >= 5h && cot::now() - evening < 6h);
+    std::cerr << "test_virtual_clock: ok\n";
+}
+
+// TEST: destroying a `task` destroys its coroutine; `detach()` lets the
+// coroutine run to completion, after which its memory is freed; a task is
+// empty once it has been detached, destroyed, or moved from
+cot::task<> test_task_lifetime() {
+    std::vector<int> log;
+    // `frame` is copied into the coroutine frame, so its use count tells
+    // whether the frame exists
+    auto printer = [&](int i, std::shared_ptr<int>) -> cot::task<> {
+        log.push_back(i);               // began
+        co_await cot::asap();
+        log.push_back(-i);              // completed
+    };
+    auto frame = std::make_shared<int>(0);
+
+    printer(1, frame);                  // `task` destroyed → coroutine destroyed
+    assert(frame.use_count() == 1);
+    auto t2 = printer(2, frame);        // `task` preserved → coroutine lives
+    auto t3 = printer(3, frame);
+    assert(!t3.empty());
+    t3.detach();                        // `task` detached → coroutine lives
+    assert(t3.empty() && frame.use_count() == 3);
+
+    co_await cot::after(1s);
+    assert((log == std::vector<int>{1, 2, 3, -2, -3}));
+    assert(t2.done());
+    assert(frame.use_count() == 2);     // the detached coroutine freed itself
+
+    t2.destroy();
+    assert(t2.empty() && frame.use_count() == 1);
+
+    auto t4 = printer(4, frame);
+    cot::task<> t5 = std::move(t4);
+    assert(t4.empty() && !t5.empty());
+    co_await t5;
+    assert(log.back() == -4);
+    std::cerr << "test_task_lifetime: ok\n";
+}
+
+// TEST: a task passed to a combinator by value (a temporary, or a named
+// task with std::move) is destroyed when it loses; a task passed by
+// reference keeps running
+cot::task<> test_combinator_task_lifetime() {
+    std::vector<int> log;
+    auto print_after = [&](cot::duration time, int i) -> cot::task<> {
+        co_await cot::after(time);
+        log.push_back(i);
+    };
+
+    // by value
+    co_await cot::first(print_after(10s, 10), print_after(20s, 20));
+    co_await cot::after(40s);
+    assert((log == std::vector<int>{10}));
+
+    // by reference
+    log.clear();
+    {
+        auto p10 = print_after(10s, 10), p20 = print_after(20s, 20);
+        co_await cot::first(p10, p20);
+        assert(p10.done() && !p20.done());
+        co_await cot::after(40s);
+        assert(p20.done());
+        assert((log == std::vector<int>{10, 20}));
+    }
+
+    // by move
+    log.clear();
+    {
+        auto p10 = print_after(10s, 10), p20 = print_after(20s, 20);
+        co_await cot::first(std::move(p10), std::move(p20));
+        co_await cot::after(40s);
+        assert((log == std::vector<int>{10}));
+    }
+
+    // attempt() follows the same rule
+    log.clear();
+    auto p30 = print_after(30s, 30);
+    auto r = co_await cot::attempt(p30, cot::after(1s));
+    assert(!r && !p30.done());
+    co_await p30;
+    assert((log == std::vector<int>{30}));
+    std::cerr << "test_combinator_task_lifetime: ok\n";
+}
+
+// TEST: combinator result types: attempt() gives a std::optional, first() a
+// std::variant in which std::monostate stands for events and void tasks, and
+// race() the tasks' own type; attempt() exits when any of its events
+// triggers
+cot::task<> test_combinator_types() {
+    auto int_task = []() -> cot::task<int> {
+        co_await cot::after(3h);
+        co_return 3;
+    };
+    auto string_task = []() -> cot::task<std::string> {
+        co_await cot::after(4h);
+        co_return std::string("four");
+    };
+    auto void_task = []() -> cot::task<> { co_await cot::after(5h); };
+
+    auto start = cot::now();
+    auto a = co_await cot::attempt(int_task(), cot::after(10h), cot::after(1h));
+    static_assert(std::is_same_v<decltype(a), std::optional<int>>);
+    assert(!a && cot::now() - start >= 1h && cot::now() - start < 2h);
+
+    auto f = co_await cot::first(int_task(), string_task(), cot::after(2h), void_task());
+    static_assert(std::is_same_v<decltype(f),
+        std::variant<int, std::string, std::monostate, std::monostate>>);
+    assert(f.index() == 2);
+
+    auto r = co_await cot::race(int_task(), int_task());
+    static_assert(std::is_same_v<decltype(r), int>);
+    assert(r == 3);
+    std::cerr << "test_combinator_types: ok\n";
+}
+
+// TEST: poll() runs the driver once and returns true while the driver has
+// outstanding work; `while (poll()) {}` runs tasks to completion like loop()
+cot::task<> test_poll() {
+    // runs synchronously, before the harness's loop()
+    assert(!cot::poll());               // nothing to do
+    int steps = 0;
+    auto worker = [&]() -> cot::task<> {
+        co_await cot::asap();
+        ++steps;
+        co_await cot::after(1h);
+        ++steps;
+        co_await cot::after(1h);
+        ++steps;
+    };
+    auto start = cot::now();
+    auto t = worker();
+    assert(steps == 0);
+    assert(cot::poll());                // runs the asap() batch
+    assert(steps >= 1 && !t.done());
+    while (cot::poll()) {
+    }
+    assert(steps == 3 && t.done());
+    assert(cot::now() - start >= 2h);
+    assert(!cot::poll());
+    std::cerr << "test_poll: ok\n";
+    co_return;
+}
+
+// TEST: clear() makes loop() exit although timers, keepalives, and driver
+// guards are outstanding, and destroys the coroutines that were waiting
+cot::task<> test_clear_destroys_coroutines() {
+    // runs synchronously, before the harness's loop()
+    int resumed = 0;
+    auto sleeper = [&](std::shared_ptr<int>) -> cot::task<> {
+        cot::driver_guard guard;
+        co_await cot::after(1h);
+        ++resumed;
+    };
+    auto frame = std::make_shared<int>(0);
+    sleeper(frame).detach();
+    sleeper(frame).detach();
+    cot::keepalive(cot::event());
+    assert(frame.use_count() == 3);
+
+    cot::clear();
+    cot::loop();
+    assert(resumed == 0 && frame.use_count() == 1);
+    assert(cot::driver::current->empty());
+
+    // the driver is usable afterwards
+    co_await cot::after(1s);
+    std::cerr << "test_clear_destroys_coroutines: ok\n";
+}
+
+// TEST: `co_await m` locks like `co_await m.lock()`; waiters acquire the
+// mutex in the order they asked; try_lock() and the try_to_lock tag acquire
+// a free mutex and fail on a held one
+cot::task<> test_mutex_fifo() {
+    cot::mutex m;
+    std::vector<int> ops;
+    auto plain = [&](int id) -> cot::task<> {
+        co_await m;
+        ops.push_back(id);
+        co_await cot::after(1s);
+        ops.push_back(-id);
+        m.unlock();
+    };
+    auto guarded = [&](int id) -> cot::task<> {
+        cot::unique_lock guard(co_await m);
+        assert(guard.owns_lock());
+        ops.push_back(id);
+        co_await cot::after(1s);
+        ops.push_back(-id);
+    };
+
+    assert(m.try_lock());               // free
+    assert(!m.try_lock());              // held
+    auto t1 = plain(1), t2 = guarded(2), t3 = plain(3), t4 = guarded(4);
+    co_await cot::after(1s);
+    assert(ops.empty());
+    m.unlock();
+    co_await cot::after(10s);
+    assert((ops == std::vector<int>{1, -1, 2, -2, 3, -3, 4, -4}));
+
+    {
+        cot::unique_lock guard(m, std::try_to_lock);
+        assert(guard.owns_lock() && guard);
+        cot::unique_lock guard2(m, std::try_to_lock);
+        assert(!guard2.owns_lock() && !guard2);
+    }
+    assert(m.try_lock());               // `guard` unlocked it
+    m.unlock();
+    std::cerr << "test_mutex_fifo: ok\n";
+}
+
+// TEST: shared access. try_lock_shared() succeeds unless the mutex is held
+// exclusively. lock_shared() proceeds right away when the mutex is held in
+// shared mode and no exclusive request is waiting, but waits behind an
+// exclusive request that is already enqueued.
+cot::task<> test_mutex_shared_access() {
+    cot::mutex m;
+    std::vector<int> ops;
+    auto reader = [&](int id) -> cot::task<> {
+        co_await m.lock_shared();
+        ops.push_back(id);
+        m.unlock_shared();
+    };
+    auto writer = [&](int id) -> cot::task<> {
+        co_await m.lock();
+        ops.push_back(id);
+        m.unlock();
+    };
+
+    assert(m.try_lock_shared());        // free
+    assert(m.try_lock_shared());        // shared with the first
+    assert(!m.try_lock());
+
+    // no exclusive request is waiting
+    auto r1 = reader(1);
+    assert(r1.done() && ops.size() == 1);
+
+    // an exclusive request is waiting
+    auto w2 = writer(2);
+    auto r3 = reader(3);
+    assert(!w2.done() && !r3.done());
+    m.unlock_shared();
+    assert(!w2.done() && !r3.done());   // one shared lock remains
+    m.unlock_shared();
+    co_await cot::after(1s);
+    assert((ops == std::vector<int>{1, 2, 3}));
+
+    assert(m.try_lock());
+    assert(!m.try_lock_shared());       // held exclusively
+    m.unlock();
+    std::cerr << "test_mutex_shared_access: ok\n";
+}
+
+// TEST: `cot::race` adds a timeout to a lock guard's lock attempt, as
+// `cot::first` does. If the timeout fires first, the guard doesn't own the
+// mutex and its request leaves the mutex's queue.
+cot::task<> test_lock_guard_race_timeout() {
+    cot::mutex m;
+    cot::unique_lock holder(co_await m);
+    cot::unique_lock guard(m, std::defer_lock);
+    auto start = cot::now();
+    co_await cot::race(guard.lock(), cot::after(1s));
+    assert(!guard.owns_lock());         // timed out
+    assert(cot::now() - start >= 1s);
+    holder.unlock();
+    assert(m.try_lock());               // the dead request wasn't granted
+    m.unlock();
+
+    // a contended request that is granted before the timeout
+    auto brief_holder = [&]() -> cot::task<> {
+        cot::unique_lock h(co_await m);
+        co_await cot::after(500ms);
+    };
+    auto ht = brief_holder();
+    start = cot::now();
+    co_await cot::race(guard.lock(), cot::after(1s));
+    assert(guard.owns_lock() && ht.done());
+    assert(cot::now() - start < 1s);
+    std::cerr << "test_lock_guard_race_timeout: ok\n";
+}
+
 int main(int argc, char* argv[]) {
     unsigned ran = 0;
 
@@ -2994,6 +3345,17 @@ int main(int argc, char* argv[]) {
     run("forward_deep_chain_delayed", test_forward_deep_chain_delayed);
     run("forward_exception", test_forward_exception);
     run("forward_detach", test_forward_detach);
+    run("event_order", test_event_order);
+    run("event_copies_arm", test_event_copies_arm);
+    run("virtual_clock", test_virtual_clock);
+    run("task_lifetime", test_task_lifetime);
+    run("combinator_task_lifetime", test_combinator_task_lifetime);
+    run("combinator_types", test_combinator_types);
+    run("poll", test_poll);
+    run("clear_destroys_coroutines", test_clear_destroys_coroutines);
+    run("mutex_fifo", test_mutex_fifo);
+    run("mutex_shared_access", test_mutex_shared_access);
+    run("lock_guard_race_timeout", test_lock_guard_race_timeout);
 
     if (ran == 0) {
         std::print(std::cerr, "No matching tests\n");
