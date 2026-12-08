@@ -270,6 +270,9 @@ private:
     unsigned clear_generation_ = 0;
     std::deque<detail::event_handle> asap_;
     timer_heap<detail::event_handle> timed_;
+    // Quorums that `trigger_all` must come back to because they have more
+    // coroutines to run here. Empty unless `trigger_all` is running.
+    std::deque<detail::event_handle> triggering_;
     std::vector<detail::event_handle> keepalives_;
 
     static constexpr uint32_t df_lock = 1;
@@ -293,6 +296,9 @@ private:
 
     inline uint32_t lock();
     inline void unlock(uint32_t flags);
+    inline void trigger_all(const detail::event_handle& eh);
+    void finish_triggering();
+
     void migrate_asap(detail::event_handle eh);
     void migrate_fd_close(int base_fd);
     inline void migrate_wake();

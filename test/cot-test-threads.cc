@@ -1579,6 +1579,58 @@ void test_user_flags_vs_lock() {
     std::cerr << "user_flags_vs_lock: ok\n";
 }
 
+// TEST: an event with several waiters on each of two drivers, triggered by a
+// third thread. Every waiter runs, on its own driver.
+void test_event_waiters_two_drivers() {
+    constexpr int ROUNDS = 300, NWAITERS = 3;
+    for (int round = 0; round != ROUNDS; ++round) {
+        cot::event ev;
+        std::atomic<int> ready{0}, ran{0};
+        std::atomic<bool> triggered{false};
+
+        auto body = [&] {
+            auto waiter = [&](cot::event e, std::thread::id home) -> cot::task<> {
+                co_await e;
+                assert(std::this_thread::get_id() == home);
+                ran.fetch_add(1, std::memory_order_relaxed);
+            };
+            std::optional<cot::driver_guard> guard(std::in_place);
+            std::vector<cot::task<>> waiters;
+            for (int i = 0; i != NWAITERS; ++i) {
+                waiters.push_back(waiter(ev, std::this_thread::get_id()));
+            }
+            auto finish = [&]() -> cot::task<> {
+                for (auto& w : waiters) {
+                    co_await w;
+                }
+                guard.reset();
+            };
+            auto ft = finish();
+            ready.fetch_add(1, std::memory_order_release);
+            cot::loop();
+            assert(ft.done());
+
+            // let the trigger finish with this driver before it goes away
+            while (!triggered.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            cot::loop();
+        };
+
+        std::thread t1(body), t2(body);
+        while (ready.load(std::memory_order_acquire) != 2) {
+            std::this_thread::yield();
+        }
+        ev.trigger();
+        triggered.store(true, std::memory_order_release);
+        t1.join();
+        t2.join();
+        assert(ran.load() == 2 * NWAITERS);
+    }
+    std::cerr << "test_event_waiters_two_drivers: ok\n";
+}
+
+
 // TEST: an event constructed on one thread, awaited on a second, and
 // triggered by a third. The awaiting driver cannot tell that the event will
 // trigger, so its loop() returns at once unless something keeps it running:
@@ -1697,6 +1749,7 @@ int main(int argc, char* argv[]) {
     };
 
     run("cross_thread_trigger", test_cross_thread_trigger);
+    run("event_waiters_two_drivers", test_event_waiters_two_drivers);
     run("user_flags_vs_lock", test_user_flags_vs_lock);
     run("fd_deref_race", test_fd_deref_race);
     run("lock_drop_vs_grant", test_lock_drop_vs_grant);

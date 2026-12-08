@@ -1,4 +1,5 @@
 #include "cotamer/cotamer.hh"
+#include <algorithm>
 #include <cstring>
 #include <iostream>
 #include <memory>
@@ -463,6 +464,250 @@ cot::task<> test_interest_event() {
     assert(val == 42);
     assert(cot::now() - start >= 11h && cot::now() - start < 12h);
     std::cerr << "interest_event: " << val << "\n";
+}
+
+// TEST: Several coroutines on one driver wait on quorums (`any()`,
+// `attempt()`) that share a member, and the driver triggers that member (a
+// timer or `asap()` event). Every coroutine must wake.
+cot::task<> test_shared_quorum_member() {
+    // runs synchronously, before the harness's loop()
+    int ran = 0;
+    auto direct = [&](cot::event e) -> cot::task<> {
+        co_await e;
+        ++ran;
+    };
+    auto via_any = [&](cot::event e, cot::event other) -> cot::task<> {
+        co_await cot::any(e, other);
+        ++ran;
+    };
+
+    // direct listener registered before the quorum
+    {
+        ran = 0;
+        cot::event e = cot::after(1ms), other;
+        auto t1 = direct(e), t2 = via_any(e, other);
+        cot::loop();
+        assert(t1.done() && t2.done() && ran == 2);
+    }
+
+    // quorum registered before the direct listener
+    {
+        ran = 0;
+        cot::event e = cot::after(1ms), other;
+        auto t1 = via_any(e, other), t2 = direct(e);
+        cot::loop();
+        assert(t1.done() && t2.done() && ran == 2);
+    }
+
+    // two quorums, timer member
+    {
+        ran = 0;
+        cot::event e = cot::after(1ms), other;
+        auto t1 = via_any(e, other), t2 = via_any(e, other);
+        cot::loop();
+        assert(t1.done() && t2.done() && ran == 2);
+    }
+
+    // two quorums, asap member
+    {
+        ran = 0;
+        cot::event e = cot::asap(), other;
+        auto t1 = via_any(e, other), t2 = via_any(e, other);
+        cot::loop();
+        assert(t1.done() && t2.done() && ran == 2);
+    }
+
+    // control: the same shape works when user code triggers the member
+    {
+        ran = 0;
+        cot::event e, other;
+        auto t1 = via_any(e, other), t2 = via_any(e, other);
+        e.trigger();
+        cot::loop();
+        assert(t1.done() && t2.done() && ran == 2);
+    }
+
+    // one timeout event shared by several `attempt()`s
+    {
+        int timeouts = 0;
+        auto never = []() -> cot::task<int> {
+            co_await cot::event();
+            co_return 0;
+        };
+        auto user = [&](cot::event timeout) -> cot::task<> {
+            auto r = co_await cot::attempt(never(), timeout);
+            assert(!r);
+            ++timeouts;
+        };
+        cot::event timeout = cot::after(5s);
+        auto t1 = user(timeout), t2 = user(timeout), t3 = user(timeout);
+        cot::loop();
+        assert(t1.done() && t2.done() && t3.done() && timeouts == 3);
+    }
+    std::cerr << "test_shared_quorum_member: ok\n";
+    co_return;
+}
+
+// TEST: Every coroutine waiting on an event runs when the event triggers,
+// however many wait on it and whatever triggers it.
+cot::task<> test_event_many_waiters() {
+    // runs synchronously, before the harness's loop()
+    std::string ran;
+    auto direct = [&](char c, cot::event e) -> cot::task<> {
+        co_await e;
+        ran += c;
+    };
+    auto via_any = [&](char c, cot::event e, cot::event other) -> cot::task<> {
+        co_await cot::any(e, other);
+        ran += c;
+    };
+    // true iff waiters `a`, `b`, ... (`n` of them) each ran once, in any order
+    auto all_ran = [&](int n) {
+        std::string sorted = ran;
+        std::sort(sorted.begin(), sorted.end());
+        return sorted == std::string("abcdefgh").substr(0, n);
+    };
+
+    for (int n = 1; n <= 8; ++n) {
+        // timer
+        {
+            ran.clear();
+            cot::event e = cot::after(1ms);
+            std::vector<cot::task<>> ts;
+            for (int i = 0; i != n; ++i) {
+                ts.push_back(direct('a' + i, e));
+            }
+            cot::loop();
+            assert(all_ran(n));
+        }
+        // asap
+        {
+            ran.clear();
+            cot::event e = cot::asap();
+            std::vector<cot::task<>> ts;
+            for (int i = 0; i != n; ++i) {
+                ts.push_back(direct('a' + i, e));
+            }
+            cot::loop();
+            assert(all_ran(n));
+        }
+        // triggered by hand, before the loop runs
+        {
+            ran.clear();
+            cot::event e;
+            std::vector<cot::task<>> ts;
+            for (int i = 0; i != n; ++i) {
+                ts.push_back(direct('a' + i, e));
+            }
+            e.trigger();
+            cot::loop();
+            assert(all_ran(n));
+        }
+        // triggered by hand, from a coroutine
+        {
+            ran.clear();
+            cot::event e;
+            std::vector<cot::task<>> ts;
+            for (int i = 0; i != n; ++i) {
+                ts.push_back(direct('a' + i, e));
+            }
+            auto trigger_later = [&]() -> cot::task<> {
+                co_await cot::after(1ms);
+                e.trigger();
+            };
+            auto tt = trigger_later();
+            cot::loop();
+            assert(all_ran(n) && tt.done());
+        }
+        // timer, with every other waiter behind a quorum
+        {
+            ran.clear();
+            cot::event e = cot::after(1ms), other;
+            std::vector<cot::task<>> ts;
+            for (int i = 0; i != n; ++i) {
+                ts.push_back(i % 2 ? via_any('a' + i, e, other) : direct('a' + i, e));
+            }
+            cot::loop();
+            assert(all_ran(n));
+        }
+    }
+
+    // The first waiter to run may destroy the others before they run.
+    for (int quorum = 0; quorum != 2; ++quorum) {
+        ran.clear();
+        cot::event e = cot::after(1ms), other;
+        std::vector<cot::task<>> victims;
+        auto killer = [&](cot::event e) -> cot::task<> {
+            co_await e;
+            ran += 'k';
+            victims.clear();
+        };
+        auto kt = killer(e);
+        for (int i = 0; i != 4; ++i) {
+            victims.push_back(quorum ? via_any('a' + i, e, other) : direct('a' + i, e));
+        }
+        cot::loop();
+        // the killer need not run first, but once it has run no victim does
+        assert(kt.done() && ran.back() == 'k');
+    }
+    std::cerr << "test_event_many_waiters: ok\n";
+    co_return;
+}
+
+// TEST: When events trigger at the same logical time, the coroutines waiting
+// on the earlier-registered event run first, whether they wait on it
+// directly or through a quorum.
+cot::task<> test_same_time_order() {
+    // runs synchronously, before the harness's loop()
+    std::string ran;
+    auto direct = [&](char c, cot::event e) -> cot::task<> {
+        co_await e;
+        ran += c;
+    };
+    auto via_any = [&](char c, cot::event e, cot::event other) -> cot::task<> {
+        co_await cot::any(e, other);
+        ran += c;
+    };
+    // true iff `ran[first, first + n)` holds the `n` letters starting at `c`,
+    // in any order
+    auto group = [&](size_t first, size_t n, char c) {
+        std::string part = ran.substr(first, n), want;
+        std::sort(part.begin(), part.end());
+        for (size_t i = 0; i != n; ++i) {
+            want += char(c + i);
+        }
+        return part == want;
+    };
+
+    for (int asap = 0; asap != 2; ++asap) {
+        auto make = [&]() { return asap ? cot::asap() : cot::after(1ms); };
+
+        // two quorum waiters on the first event, a direct waiter on the second
+        {
+            ran.clear();
+            cot::event e1 = make(), e2 = make(), other;
+            auto a = via_any('a', e1, other), b = via_any('b', e1, other),
+                c = direct('c', e2);
+            cot::loop();
+            assert(ran.size() == 3 && group(0, 2, 'a') && ran[2] == 'c');
+        }
+
+        // three events, each with direct and quorum waiters
+        {
+            ran.clear();
+            cot::event e1 = make(), e2 = make(), e3 = make(), other;
+            auto a = direct('a', e1), b = via_any('b', e1, other),
+                c = via_any('c', e1, other);
+            auto d = via_any('d', e2, other), e = direct('e', e2),
+                f = direct('f', e2), g = via_any('g', e2, other);
+            auto h = via_any('h', e3, other), i = via_any('i', e3, other);
+            cot::loop();
+            assert(ran.size() == 9 && group(0, 3, 'a') && group(3, 4, 'd')
+                   && group(7, 2, 'h'));
+        }
+    }
+    std::cerr << "test_same_time_order: ok\n";
+    co_return;
 }
 
 // TEST: explicit_trigger_quorum — test difference between natural and explicit
@@ -3852,6 +4097,9 @@ int main(int argc, char* argv[]) {
     run("interest_and_nested", test_interest_and_nested);
     run("interest_event", test_interest_event);
     run("explicit_trigger_quorum", test_explicit_trigger_quorum);
+    run("shared_quorum_member", test_shared_quorum_member);
+    run("event_many_waiters", test_event_many_waiters);
+    run("same_time_order", test_same_time_order);
     run("multi_interest", test_multi_interest);
     run("nested_interest_propagation", test_nested_interest_propagation);
     run("stored_event_triggers", test_stored_event_triggers);

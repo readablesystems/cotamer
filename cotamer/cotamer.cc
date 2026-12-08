@@ -113,10 +113,8 @@ bool driver::loop(looptype lt) {
         for (size_t n = asap_quota; n != 0 && !asap_.empty(); --n) {
             auto eh = std::move(asap_.front());
             asap_.pop_front();
-            while (auto coh = eh->driver_trigger(this)) {
-                coh();
-                step_time();
-            }
+            trigger_all(eh);
+            step_time();
         }
 
         // remove dead keepalives
@@ -186,15 +184,25 @@ bool driver::loop(looptype lt) {
                && timed_.top_time() <= snow_) {
             auto eh = std::move(timed_.top());
             timed_.pop();
-            while (auto coh = eh->driver_trigger(this)) {
-                coh();
-                step_time();
-            }
+            trigger_all(eh);
+            step_time();
         }
 
         // exit if polling
         if (lt == looptype::poll) {
             return true;
+        }
+    }
+}
+
+// Run the coroutines of this driver that wait on events posted to
+// `triggering_`, in the order posted.
+void driver::finish_triggering() {
+    while (!triggering_.empty()) {
+        auto eh = std::move(triggering_.front());
+        triggering_.pop_front();
+        while (auto coh = eh->driver_trigger(this)) {
+            coh();
         }
     }
 }
@@ -230,10 +238,7 @@ void driver::process_clearing() {
         fd = fdu->fd;
         auto wix = fds_.take_watch_list(fd, fdevent::all, 0);
         while (wix) {
-            auto eh = fds_.pop_watch_list_event(wix);
-            while (auto coh = eh->driver_trigger(this)) {
-                coh();
-            }
+            trigger_all(fds_.pop_watch_list_event(wix));
         }
     }
 
@@ -241,9 +246,7 @@ void driver::process_clearing() {
     while (!timed_.empty()) {
         auto eh = std::move(timed_.top());
         timed_.pop();
-        while (auto coh = eh->driver_trigger(this)) {
-            coh();
-        }
+        trigger_all(eh);
     }
     // trigger all signal events
     if (signals_) {

@@ -58,7 +58,7 @@ int test_source_order() {
     auto t2 = awaiter(2, cot::after(5ms));
     auto t3 = awaiter(3, cot::after(10ms));
     auto t4 = awaiter(4, cot::after(10ms));
-    auto t5 = awaiter(5, cot::after(5ms));     // earlier expiration time
+    auto t5 = awaiter(5, cot::after(5ms));     // i.e., same time as t2
     cot::loop();
     std::print("\n");
     return 0;

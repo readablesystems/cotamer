@@ -95,7 +95,7 @@ most event operations are thread-safe—it works to construct, trigger, and awai
 the same event on three different threads. (Event assignment with `operator=` is
 not thread-safe.)
 
-When multiple events trigger at the same logical time, their coroutines run in
+When multiple events are set for the same logical time, their coroutines wake in
 the order the events were registered:
 
 ```cpp
@@ -110,13 +110,16 @@ int main() {
     auto t2 = awaiter(2, cot::after(5ms));
     auto t3 = awaiter(3, cot::after(10ms));
     auto t4 = awaiter(4, cot::after(10ms));
-    auto t5 = awaiter(5, cot::after(5ms));     // earlier expiration time
+    auto t5 = awaiter(5, cot::after(5ms));     // i.e., same time as t2
     cot::loop();
     std::print("\n");
 }
 
 // always prints `0 1 2 5 3 4`
 ```
+
+However, when multiple coroutines suspend on *the same* event, their order of
+execution is unspecified.
 
 
 ## Combinators: `any`, `all`, `attempt`, `first`, `race` {#combinators}

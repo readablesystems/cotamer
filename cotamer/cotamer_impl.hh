@@ -565,7 +565,7 @@ struct event_body {
     inline std::coroutine_handle<> driver_trigger(driver* drv);
 
     inline bool trigger_unlock(uint32_t flags, driver* drv = nullptr,
-                               std::coroutine_handle<>* cot = nullptr);
+                               std::coroutine_handle<>* coh = nullptr);
 
 
     std::atomic<uint32_t> refcount_ = 1;
@@ -755,7 +755,7 @@ inline bool event_body::trigger_unlock(uint32_t f, driver* drv,
         f = qbody->cull_members(f);
     }
     // Process listeners: remove quorums, maybe claim 1 `drv` coroutine,
-    // and collect all other interested drivers with interested coroutines.
+    // and collect the drivers of the coroutines that remain.
     small_vector<uintptr_t, 3> quorums;
     small_vector<driver*, 3> drivers;
     auto lit = listeners_.begin(), oit = lit, eit = listeners_.end();
@@ -766,15 +766,18 @@ inline bool event_body::trigger_unlock(uint32_t f, driver* drv,
         }
         auto lcoh = listener_coroutine(*lit);
         driver* ldrv = lcoh.promise().home_;
-        if (ldrv == drv) {
-            // The coroutine `lcoh` should run on driver `drv`, which called
-            // us via `driver_trigger`. No need to post this event to
-            // `drivers`: our caller will run it to completion.
-            if (!*coh) {
-                *coh = lcoh;
-                continue;
-            }
-        } else if (std::find(drivers.begin(), drivers.end(), ldrv) == drivers.end()) {
+        // When called via `driver_trigger`, return the first coroutine for
+        // that driver for immediate execution
+        if (ldrv == drv && !*coh) {
+            *coh = lcoh;
+            continue;
+        }
+        // Otherwise `lcoh` stays listed, and its driver must come back for
+        // it. `drv` does that by itself for the event it is triggering, but
+        // a quorum may be triggered by one of its members, so it is posted to
+        // `drv` like any other driver.
+        if ((ldrv != drv || (f & ef_quorum))
+            && std::find(drivers.begin(), drivers.end(), ldrv) == drivers.end()) {
             drivers.push_back(ldrv);
         }
         if (oit != lit) {
@@ -791,18 +794,22 @@ inline bool event_body::trigger_unlock(uint32_t f, driver* drv,
         auto qb = listener_quorum(listener);
         qb->trigger_member(this, drv, coh);
     }
-    // Store references on the `migrate_` lists of remote drivers so they run
-    // the relevant coroutines.
     if (!drivers.empty()) {
+        // Post this event to each driver that has coroutines left to run.
+        // Different drivers use `migrate_`; this driver uses `asap_` or
+        // `triggering_`.
         ref(drivers.size());
+        bool nondrv = !drv;
         if (!drv) {
             drv = driver::current.get();
         }
         for (auto* d : drivers) {
-            if (d == drv) {
+            if (d != drv) {
+                d->migrate_asap(event_handle{this});
+            } else if (nondrv) {
                 d->asap_.emplace_back(this);
             } else {
-                d->migrate_asap(event_handle{this});
+                d->triggering_.emplace_back(this);
             }
         }
     }
@@ -823,7 +830,8 @@ inline std::coroutine_handle<> event_body::driver_trigger(driver* drv) {
         trigger_unlock(f, drv, &coh);
         return coh;
     }
-    // Already triggered; search for a coroutine on this driver.
+    // Otherwise, already triggered, but a coroutine for this driver may
+    // remain.
     for (auto& l : listeners_) {
         if (listener_coroutine(l).promise().home_ == drv) {
             coh = listener_coroutine(l);
@@ -1957,6 +1965,20 @@ inline uint32_t driver::lock() {
 
 inline void driver::unlock(uint32_t flags) {
     lock_.store(flags, std::memory_order_release);
+}
+
+// Trigger `eh` for this driver and run every coroutine of this driver that
+// was waiting on it, directly or through quorums. `driver_trigger` hands
+// back one coroutine per call, so call it until none is left. A quorum that
+// `eh` triggered posts itself to `triggering_` if it has more to run here;
+// those are run before the caller moves on to its next event.
+inline void driver::trigger_all(const detail::event_handle& eh) {
+    while (auto coh = eh->driver_trigger(this)) {
+        coh();
+    }
+    if (!triggering_.empty()) [[unlikely]] {
+        finish_triggering();
+    }
 }
 
 inline size_t driver::timer_size() const noexcept {

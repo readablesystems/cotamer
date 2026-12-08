@@ -572,11 +572,8 @@ bool driver::watch_fds(detail::fd_batch& batch, duration timeout) {
 #endif
         auto wix = fds_.take_watch_list(fdu->fd, fdu->mask, fdu->epoch);
         while (wix) {
-            auto eh = fds_.pop_watch_list_event(wix, fdu->mask);
-            while (auto coh = eh->driver_trigger(this)) {
-                coh();
-                step_time();
-            }
+            trigger_all(fds_.pop_watch_list_event(wix, fdu->mask));
+            step_time();
         }
     }
 
@@ -761,10 +758,8 @@ void driver::deliver_signals(bool all) {
     signal_waiting_ = detail::any_strong(ss.waiters);
 
     for (auto& w : fire) {
-        while (auto coh = w.eh->driver_trigger(this)) {
-            coh();
-            step_time();
-        }
+        trigger_all(w.eh);
+        step_time();
     }
 
     // restore actions after triggering, so re-waiting keeps our handler
