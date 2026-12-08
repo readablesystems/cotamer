@@ -2188,20 +2188,21 @@ template <bool shared>
 inline void mutex::unlock_p() {
     latch_type l = latch_.load(std::memory_order_relaxed);
     if constexpr (shared) {
-        // Fast-path unlock: not latched, no shared waiter, and either no
-        // exclusive waiter or the shared lock is still held.
+        // Fast-path unlock: not latched, no shared waiter, locked in shared
+        // mode, and if there is an exclusive waiter, still locked afterwards.
         if (!(l & (mf_latch | mf_next_shared))
-            && (!(l & mf_next_excl) || l >= 2 * mf_lock_shared)
+            && l >= ((l & mf_next_excl) ? 2 * mf_lock_shared : mf_lock_shared)
             && latch_.compare_exchange_strong(l, l - mf_lock_shared, std::memory_order_release, std::memory_order_relaxed)) {
             return;
         }
     } else {
-        // Fast-path unlock: not latched, no waiter.
-        if (!(l & (mf_latch | mfm_next))
-            && latch_.compare_exchange_strong(l, l - mf_lock_excl, std::memory_order_release, std::memory_order_relaxed)) {
+        // Fast-path unlock: locked in exclusive mode, not latched, no waiter.
+        if (l == mf_lock_excl
+            && latch_.compare_exchange_strong(l, 0, std::memory_order_release, std::memory_order_relaxed)) {
             return;
         }
     }
+    // Everything else, including a mutex that is not locked, goes here.
     unlock_impl(shared);
 }
 

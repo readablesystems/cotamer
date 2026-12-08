@@ -393,6 +393,10 @@ uintptr_t mutex::lock_impl(bool shared, bool droppable) {
 
 void mutex::unlock_impl(bool shared) {
     latch_type l = latch();
+    // Unlocking a mutex that is not locked in this mode would corrupt it.
+    if (shared ? l < mf_lock_shared : l != mf_lock_excl) {
+        detail::fatal(cotamer_errc::bad_unlock);
+    }
     l = notify_locked(l - (shared ? mf_lock_shared : mf_lock_excl));
     unlatch(l);
 }
@@ -445,6 +449,8 @@ constexpr const char* cotamer_error::message(cotamer_errc ec) noexcept {
         return "invalid co_await on empty/detached task";
     case cotamer_errc::unreachable:
         return "executing unreachable code";
+    case cotamer_errc::bad_unlock:
+        return "unlocking a mutex that is not locked";
     default:
         return "unknown cotamer error";
     }

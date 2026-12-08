@@ -567,7 +567,8 @@ private:
 enum class cotamer_errc {
     cross_driver_await = 1,
     empty_await = 2,
-    unreachable = 3
+    unreachable = 3,
+    bad_unlock = 4
 };
 
 struct cotamer_error : std::logic_error {
