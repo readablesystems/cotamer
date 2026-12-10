@@ -321,6 +321,44 @@ cot::task<> test_error_path() {
 }
 
 
+// TEST: curl_reset() while a fetch is in flight; the fetch can still be
+// destroyed afterwards.
+cot::task<> test_reset_in_flight() {
+    // runs synchronously, before main's loop()
+    {
+        auto t = cot::curl_fetch("http://127.0.0.1:9/");
+        cot::poll();
+        cot::curl_reset();
+    }
+    cot::curl_reset();
+    std::cerr << "reset_in_flight: ok\n";
+    co_return;
+}
+
+
+// TEST: cot::reset() between fetches, without curl_reset(). The second
+// fetch starts afresh and completes.
+cot::task<> test_after_driver_reset() {
+    // runs synchronously, before main's loop()
+    for (int i = 0; i != 2; ++i) {
+        auto t = cot::curl_fetch("http://127.0.0.1:1/");
+        cot::loop();
+        assert(t.done());
+        bool threw = false;
+        try {
+            t.promise_ptr()->result();
+        } catch (const cot::curl_error&) {
+            threw = true;
+        }
+        assert(threw);
+        cot::reset();
+    }
+    cot::curl_reset();
+    std::cerr << "after_driver_reset: ok\n";
+    co_return;
+}
+
+
 cot::task<> run_all(int argc, char* argv[]) {
     int& ran = *new int(0);  // leak, we just care about count for error reporting
     auto should_run = [&](const char* name) {
@@ -337,6 +375,10 @@ cot::task<> run_all(int argc, char* argv[]) {
         co_await fn();
     };
 
+    // These two drive the loop themselves, so they must run first, before
+    // anything suspends and main's loop() starts.
+    co_await run("reset_in_flight", test_reset_in_flight);
+    co_await run("after_driver_reset", test_after_driver_reset);
     co_await run("basic_get",   test_basic_get);
     co_await run("redirect",    test_redirect);
     co_await run("protocols",   test_protocols);

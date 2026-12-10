@@ -3539,6 +3539,88 @@ cot::task<> test_clear_destroys_coroutines() {
     std::cerr << "test_clear_destroys_coroutines: ok\n";
 }
 
+// TEST: a coroutine suspended on an event the driver doesn't know about
+// survives clear() and reset(), but is unwound rather than resumed if the
+// event triggers afterwards
+cot::task<> test_clear_stale_waiter() {
+    // runs synchronously, before the harness's loop()
+    struct mark_unwound {
+        bool& unwound;
+        ~mark_unwound() {
+            unwound = true;
+        }
+    };
+    for (int variant = 0; variant != 4; ++variant) {
+        cot::event e;
+        bool resumed = false, unwound = false;
+        auto waiter = [&]() -> cot::task<> {
+            mark_unwound mark{unwound};
+            if (variant < 2) {
+                co_await e;
+            } else {
+                co_await cot::any(e, cot::event());
+            }
+            resumed = true;
+        };
+        auto t = waiter();
+        cot::loop();
+        if (variant % 2 == 0) {
+            cot::clear();
+            cot::loop();
+        } else {
+            cot::reset();
+        }
+        assert(!t.done() && !unwound);
+        e.trigger();
+        cot::loop();
+        assert(t.done() && unwound && !resumed);
+    }
+
+    // a waiter that suspends after the clear resumes normally
+    cot::event e;
+    bool resumed = false;
+    auto waiter = [&]() -> cot::task<> {
+        co_await e;
+        resumed = true;
+    };
+    auto t = waiter();
+    e.trigger();
+    cot::loop();
+    assert(t.done() && resumed);
+
+    co_await cot::after(1s);
+    std::cerr << "test_clear_stale_waiter: ok\n";
+}
+
+// TEST: reset() keeps the thread's driver object, so a driver_guard that
+// outlives reset() can be destroyed or assigned, and no longer counts
+cot::task<> test_reset_driver_guard() {
+    // runs synchronously, before the harness's loop()
+    auto drv = cot::driver::current.get();
+    auto g = std::make_unique<cot::driver_guard>();
+    assert(!drv->empty());
+    cot::reset();
+    assert(cot::driver::current.get() == drv && drv->empty());
+    g.reset();
+    assert(drv->empty());
+
+    // likewise a guard moved from before the reset
+    cot::driver_guard g1;
+    cot::driver_guard g2(std::move(g1));
+    cot::reset();
+    assert(drv->empty());
+    {
+        cot::driver_guard g3;           // a new guard counts
+        assert(!drv->empty());
+        g1 = std::move(g2);             // `g1` is now the stale guard
+        g1 = std::move(g2);             // dropping it doesn't uncount `g3`
+        assert(!drv->empty());
+    }
+    assert(drv->empty());
+    co_await cot::after(1s);
+    std::cerr << "test_reset_driver_guard: ok\n";
+}
+
 // TEST: `co_await m` locks like `co_await m.lock()`; waiters acquire the
 // mutex in the order they asked; try_lock() and the try_to_lock tag acquire
 // a free mutex and fail on a held one
@@ -4209,6 +4291,8 @@ int main(int argc, char* argv[]) {
     run("combinator_types", test_combinator_types);
     run("poll", test_poll);
     run("clear_destroys_coroutines", test_clear_destroys_coroutines);
+    run("clear_stale_waiter", test_clear_stale_waiter);
+    run("reset_driver_guard", test_reset_driver_guard);
     run("mutex_fifo", test_mutex_fifo);
     run("mutex_shared_access", test_mutex_shared_access);
     run("lock_guard_race_timeout", test_lock_guard_race_timeout);

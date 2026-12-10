@@ -123,7 +123,7 @@ bool driver::loop(looptype lt) {
         }
 
         // if clearing, empty fds, keepalives, and timeouts
-        if (clearing_) {
+        if (clearing()) {
             process_clearing();
         }
 
@@ -141,7 +141,7 @@ bool driver::loop(looptype lt) {
             && guard_count_ == 0
             && keepalives_.empty()
             && (!signals_ || !cull_signals())) {
-            clearing_ = false;
+            clear_generation_ += clear_generation_ & 1;
             return false;
         }
 
@@ -151,7 +151,7 @@ bool driver::loop(looptype lt) {
             || !real_time_
             || lock_.load(std::memory_order_relaxed)
             || lt == looptype::poll
-            || clearing_) {
+            || clearing()) {
             timeout = duration::zero();
         } else if (!timed_.empty()) {
             timeout = timed_.top_time() - steady_now();
@@ -223,14 +223,13 @@ void driver::finish_migrate() {
 }
 
 void driver::clear() {
-    clearing_ = true;
+    clear_generation_ |= 1;
 }
 
 void driver::process_clearing() {
-    assert(clearing_);
+    assert(clearing());
     keepalives_.clear();
     guard_count_ = 0;
-    ++clear_generation_;
 
     // trigger all fd events (but coroutines throw rather than running)
     int fd = -1;
@@ -254,12 +253,22 @@ void driver::process_clearing() {
     }
 }
 
+// Return a cleared driver to its initial state. The driver object itself is
+// reused, so pointers to it held by coroutines and guards stay valid.
+void driver::reinitialize() {
+    if (signals_) {
+        close_signals();
+    }
+    virtual_epoch_ = std::chrono::system_clock::from_time_t(1634070069);
+    snow_ = steady_time_point{};
+    real_time_ = global_real_time.load(std::memory_order_relaxed);
+}
+
 void reset() {
-    // Clear the old driver while it is still current, so that coroutines
-    // woken by clearing can't register events with the new driver.
-    driver::current->clear();
-    driver::current->loop();
-    driver::current.reset(new driver);
+    auto drv = driver::current.get();
+    drv->clear();
+    drv->loop();
+    drv->reinitialize();
 }
 
 

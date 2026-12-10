@@ -1403,6 +1403,26 @@ void test_clear_with_fd_events() {
 }
 
 
+// TEST: reset() while tcp_connect() waits for its DNS helper thread. When
+// the helper finishes, the waiting coroutine is unwound, not resumed.
+void test_reset_dns_lookup() {
+    cot::reset();
+
+    bool resumed = false;
+    auto fn = [&]() -> cot::task<> {
+        auto f = co_await cot::tcp_connect("localhost:9");
+        resumed = true;
+    };
+    auto t = fn();
+    cot::reset();
+    // give the helper thread time to finish and trigger its notifier
+    std::this_thread::sleep_for(100ms);
+    cot::loop();
+    assert(t.done() && !resumed);
+    std::cerr << "reset_dns_lookup: ok\n";
+}
+
+
 // TEST: virtual time advances while an idle fd is watched
 void test_virtual_time_idle_fd() {
     cot::set_clock(cot::clock::virtual_time);
@@ -2714,6 +2734,7 @@ int main(int argc, char* argv[]) {
     };
 
     run_threaded("clear_with_fd_events", test_clear_with_fd_events);
+    run_threaded("reset_dns_lookup", test_reset_dns_lookup);
     run_threaded("virtual_time_idle_fd", test_virtual_time_idle_fd);
     run_threaded("virtual_time_closed", test_virtual_time_closed);
     run_threaded("close_wakes_reader", test_close_wakes_reader);

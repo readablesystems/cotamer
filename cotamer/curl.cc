@@ -27,7 +27,7 @@ public:
     ~curl_driver();
     curl_driver(const curl_driver&) = delete;
     curl_driver& operator=(const curl_driver&) = delete;
-    static curl_driver& current();
+    static std::shared_ptr<curl_driver> current();
 
     CURLM* multi() const noexcept { return multi_; }
 
@@ -36,6 +36,7 @@ public:
 
 private:
     CURLM* multi_;
+    unsigned generation_;     // driver generation when constructed
 
     // timer management
     event expiry_;
@@ -67,13 +68,16 @@ private:
 };
 
 static std::once_flag curl_global_once;
-thread_local std::unique_ptr<curl_driver> current_curl_driver;
+thread_local std::shared_ptr<curl_driver> current_curl_driver;
 
-curl_driver& curl_driver::current() {
-    if (!current_curl_driver) {
+std::shared_ptr<curl_driver> curl_driver::current() {
+    // A `curl_driver` runs coroutines on the Cotamer driver; if that driver
+    // has been cleared since, they are gone, so start afresh.
+    if (!current_curl_driver
+        || current_curl_driver->generation_ != driver::current->generation()) {
         current_curl_driver.reset(new curl_driver);
     }
-    return *current_curl_driver;
+    return current_curl_driver;
 }
 
 
@@ -82,6 +86,7 @@ curl_driver::curl_driver() {
         curl_global_init(CURL_GLOBAL_DEFAULT);
     });
     multi_ = curl_multi_init();
+    generation_ = driver::current->generation();
     curl_multi_setopt(multi_, CURLMOPT_SOCKETFUNCTION, &socket_cb);
     curl_multi_setopt(multi_, CURLMOPT_SOCKETDATA, this);
     curl_multi_setopt(multi_, CURLMOPT_TIMERFUNCTION, &timer_cb);
@@ -300,14 +305,14 @@ size_t write_header_cb(char* ptr, size_t size, size_t nmemb, void* userdata) {
 // RAII for a curl easy handle
 struct easy_guard {
     CURL* easy;
-    curl_driver& drv;
+    std::shared_ptr<curl_driver> drv;   // kept alive while the fetch exists
 
     easy_guard(CURL* e)
         : easy(e), drv(curl_driver::current()) {
-        drv.add(easy);
+        drv->add(easy);
     }
     ~easy_guard() {
-        drv.remove(easy);
+        drv->remove(easy);
         curl_easy_cleanup(easy);
     }
 };

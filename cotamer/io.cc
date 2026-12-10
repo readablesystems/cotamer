@@ -781,7 +781,7 @@ bool driver::cull_signals() {
         return false;
     });
     signal_waiting_ = detail::any_strong(signals_->waiters);
-    return signal_waiting_ || (clearing_ && !signals_->waiters.empty());
+    return signal_waiting_ || (clearing() && !signals_->waiters.empty());
 }
 
 void driver::close_signals() {

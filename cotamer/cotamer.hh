@@ -247,6 +247,7 @@ public:
 
     void clear();
     inline bool clearing() const noexcept;
+    inline unsigned generation() const noexcept;
 
     // introspection
     inline size_t timer_size() const noexcept;
@@ -260,13 +261,16 @@ private:
     friend struct detail::fd_body;
     friend class driver_guard;
     friend struct detail::task_final_awaiter;
+    friend void reset();
     friend void set_clock(cotamer::clock);
 
     system_time_point virtual_epoch_;
     steady_time_point snow_;
-    bool clearing_ = false;
     bool real_time_ = false;
     int guard_count_ = 0;
+    // Incremented when `clear()` starts and again when clearing completes,
+    // so an odd value means the driver is clearing. Guards and suspended
+    // coroutines remember a generation; they are stale once it has changed.
     unsigned clear_generation_ = 0;
     std::deque<detail::event_handle> asap_;
     timer_heap<detail::event_handle> timed_;
@@ -313,6 +317,7 @@ private:
     bool loop(looptype);
 
     void process_clearing();
+    void reinitialize();
 
     event add_signal_wait(int signo, bool weak);
     void deliver_signals(bool all = false);
@@ -327,7 +332,7 @@ inline void set_clock(clock);
 inline void loop();                    // run event loop until quiescent
 inline bool poll();                    // run event loop once without blocking
 inline void clear();                   // cancel all pending events
-void reset();                          // destroy and recreate driver
+void reset();                          // clear driver and restore initial state
 
 inline system_time_point now() noexcept;
 inline steady_time_point steady_now() noexcept;

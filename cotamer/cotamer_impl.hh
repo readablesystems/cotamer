@@ -930,6 +930,7 @@ inline bool event_handle::idle() const noexcept {
 struct task_event_awaiter {
     event_handle eh_;
     std::coroutine_handle<task_promise_base> coroutine_;
+    unsigned generation_ = 0;   // driver generation the coroutine may resume in
 
     ~task_event_awaiter() {
         if (coroutine_) {
@@ -951,13 +952,20 @@ struct task_event_awaiter {
             return false;
         }
         coroutine_ = task_promise_base::convert_handle(awaiting);
+        // Remember the driver's generation, rounded up to even: a coroutine
+        // that suspends while the driver is clearing may resume once
+        // clearing completes, but not before.
+        unsigned gen = coroutine_.promise().home_->generation();
+        generation_ = gen + (gen & 1);
         eb->add_listener_unlock(coroutine_, ef);
         return true;
     }
     void await_resume() {
-        // Check if our driver is being cleared, which can only happen if we
-        // suspended ((bool) coroutine_).
-        bool clearing = coroutine_ && coroutine_.promise().home_->clearing();
+        // Check if our driver is being cleared, or has been cleared since we
+        // suspended. Either can only happen if we suspended
+        // ((bool) coroutine_).
+        bool clearing = coroutine_
+            && coroutine_.promise().home_->generation() != generation_;
         // Optimization: Don't call remove_listener, which will do nothing
         coroutine_ = nullptr;
         // Recover memory when clearing a driver (for instance, if a test exits
@@ -1400,7 +1408,11 @@ inline bool driver::empty() const noexcept {
 }
 
 inline bool driver::clearing() const noexcept {
-    return clearing_;
+    return clear_generation_ & 1;
+}
+
+inline unsigned driver::generation() const noexcept {
+    return clear_generation_;
 }
 
 inline void driver::keepalive(event e) {
