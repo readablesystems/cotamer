@@ -509,9 +509,11 @@ struct event_body {
         return (relaxed_flags() & ef_empty) != 0;
     }
 
-    // The event has triggered.
+    // The event has triggered. The acquire load orders the caller after the
+    // triggering thread, so the caller can read what that thread wrote
+    // before it triggered.
     bool triggered() const noexcept {
-        return (relaxed_flags() & ef_triggered) != 0;
+        return (flags_.load(std::memory_order_acquire) & ef_triggered) != 0;
     }
 
     inline uint32_t lock() {
@@ -527,7 +529,8 @@ struct event_body {
 
     inline uint32_t untriggered_lock() {
         while (true) {
-            uint32_t flags = relaxed_flags();
+            // acquire for the same reason as `triggered()`
+            uint32_t flags = flags_.load(std::memory_order_acquire);
             if ((flags & ef_triggered)
                 || ((flags & ef_lock) == 0
                     && flags_.compare_exchange_weak(flags, flags | ef_lock, std::memory_order_acquire, std::memory_order_relaxed))) {

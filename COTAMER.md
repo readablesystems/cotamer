@@ -554,3 +554,12 @@ coroutine starts waiting for the first coroutine’s result. Note, however, that
 an `interest_event` cannot trigger until its coroutine suspends for the first
 time. (Before that first suspension, the coroutine cannot tell whether its
 caller is interested in its result.)
+
+
+### Synchronization
+
+Event triggering acts to synchronize memory operations across threads.
+Triggering an event with `e.trigger()` synchronizes with `e.triggered()`: if
+thread T1 writes an object and then triggers event `e`, and another thread T2
+observes `e.triggered() == true` (either directly, or through `co_await e`) and
+then reads the object T1 wrote, then T2’s reads will safely observe T1’s writes.

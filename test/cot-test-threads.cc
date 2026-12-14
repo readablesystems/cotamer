@@ -3,6 +3,7 @@
 #include <cassert>
 #include <cstring>
 #include <iostream>
+#include <memory>
 #include <optional>
 #include <thread>
 #include <fcntl.h>
@@ -1631,6 +1632,51 @@ void test_event_waiters_two_drivers() {
 }
 
 
+cot::task<> publish_reader(cot::event e, const int* value, int* result) {
+    cot::driver_guard guard;
+    co_await e;
+    *result = *value;
+}
+
+// TEST: what a thread writes before it triggers an event is visible to
+// whoever then finds the event triggered, with nothing else ordering the two
+// threads. A coroutine finds out by awaiting the event, whether or not the
+// event had already triggered, or by asking `triggered()`.
+// (A failure shows up as a ThreadSanitizer report.)
+void test_trigger_publishes() {
+    for (int round = 0; round != 300; ++round) {
+        int value = 0, result = 0;
+        cot::event e;
+        // relaxed, so that this flag does not itself order the threads
+        std::atomic<bool> triggered{false};
+        std::thread th([&, e, round]() mutable {
+            value = round + 1;
+            e.trigger();
+            triggered.store(true, std::memory_order_relaxed);
+        });
+        if (round % 3 == 0) {
+            // the coroutine awaits an event that has already triggered
+            while (!triggered.load(std::memory_order_relaxed)) {
+                std::this_thread::yield();
+            }
+        }
+        if (round % 3 != 2) {
+            auto t = publish_reader(e, &value, &result);
+            cot::loop();
+            assert(t.done());
+        } else {
+            while (!e.triggered()) {
+                std::this_thread::yield();
+            }
+            result = value;
+        }
+        assert(result == round + 1);
+        th.join();
+    }
+    std::cerr << "test_trigger_publishes: ok\n";
+}
+
+
 // TEST: an event constructed on one thread, awaited on a second, and
 // triggered by a third. The awaiting driver cannot tell that the event will
 // trigger, so its loop() returns at once unless something keeps it running:
@@ -1749,6 +1795,7 @@ int main(int argc, char* argv[]) {
     };
 
     run("cross_thread_trigger", test_cross_thread_trigger);
+    run("trigger_publishes", test_trigger_publishes);
     run("event_waiters_two_drivers", test_event_waiters_two_drivers);
     run("user_flags_vs_lock", test_user_flags_vs_lock);
     run("fd_deref_race", test_fd_deref_race);
