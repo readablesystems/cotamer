@@ -1383,7 +1383,9 @@ inline system_time_point driver::now() noexcept {
     if (real_time_) {
         return std::chrono::system_clock::now();
     }
-    return virtual_epoch_ + std::chrono::duration_cast<std::chrono::system_clock::duration>(snow_.time_since_epoch());
+    // virtual time starts at 2021-10-12 20:21:09 UTC
+    constexpr system_time_point virtual_epoch{std::chrono::seconds{1634070069}};
+    return virtual_epoch + std::chrono::duration_cast<std::chrono::system_clock::duration>(snow_.time_since_epoch());
 }
 
 inline steady_time_point driver::steady_now() noexcept {

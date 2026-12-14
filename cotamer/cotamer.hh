@@ -264,7 +264,6 @@ private:
     friend void reset();
     friend void set_clock(cotamer::clock);
 
-    system_time_point virtual_epoch_;
     steady_time_point snow_;
     bool real_time_ = false;
     int guard_count_ = 0;

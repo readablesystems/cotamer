@@ -66,8 +66,7 @@ thread_local std::unique_ptr<driver> driver::current{new driver};
 std::atomic<bool> driver::global_real_time;
 
 driver::driver()
-    : virtual_epoch_(std::chrono::system_clock::from_time_t(1634070069)),
-      real_time_(global_real_time.load(std::memory_order_relaxed)) {
+    : real_time_(global_real_time.load(std::memory_order_relaxed)) {
 }
 
 driver::~driver() {
@@ -259,7 +258,6 @@ void driver::reinitialize() {
     if (signals_) {
         close_signals();
     }
-    virtual_epoch_ = std::chrono::system_clock::from_time_t(1634070069);
     snow_ = steady_time_point{};
     real_time_ = global_real_time.load(std::memory_order_relaxed);
 }
