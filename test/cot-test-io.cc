@@ -91,10 +91,12 @@ cot::task<> test_realtime_timer() {
 // TEST: TCP echo server
 cot::task<> test_tcp_echo() {
     uint16_t port = 19876;
+    cot::event listening;
 
     // Echo server: accept one connection, echo back one frame, then close
     auto server = [&]() -> cot::task<> {
         auto lfd = co_await cot::tcp_listen("127.0.0.1:" + std::to_string(port));
+        listening.trigger();
         auto cfd = co_await cot::tcp_accept(lfd);
         message_stream readbuf(cfd, message_stream::receiver);
         message_stream writebuf(cfd, message_stream::sender);
@@ -104,8 +106,10 @@ cot::task<> test_tcp_echo() {
     };
     server().detach();
 
-    // Give the server a moment to start listening
-    co_await cot::after(2ms); // give `tcp_listen` a chance
+    // Wait until the server is listening. (A timed wait would not do: in
+    // virtual time it returns at once, and the client's connection would be
+    // refused if its address lookup finished first.)
+    co_await listening;
 
     // Client: connect, send a frame, receive the echo
     auto client = [&]() -> cot::task<> {
@@ -125,9 +129,11 @@ cot::task<> test_tcp_echo() {
 // TEST: TCP framed message exchange, multiple frames
 cot::task<> test_tcp_multi_frame() {
     uint16_t port = 19877;
+    cot::event listening;
 
     auto server = [&]() -> cot::task<> {
         auto lfd = co_await cot::tcp_listen("127.0.0.1:" + std::to_string(port));
+        listening.trigger();
         auto cfd = co_await cot::tcp_accept(lfd);
         // Receive 3 messages and send them back reversed
         std::vector<std::string> frames;
@@ -143,7 +149,7 @@ cot::task<> test_tcp_multi_frame() {
     };
     server().detach();
 
-    co_await cot::after(2ms); // give `tcp_listen` a chance
+    co_await listening;     // as in `test_tcp_echo`
 
     auto client = [&]() -> cot::task<> {
         auto cfd = co_await cot::tcp_connect("127.0.0.1:" + std::to_string(port));
