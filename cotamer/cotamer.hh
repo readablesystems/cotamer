@@ -220,7 +220,7 @@ public:
     inline void step_time() noexcept;
 
     inline bool empty() const noexcept;
-    inline void keepalive(event);
+    void keepalive(event);
 
     inline void asap(event);
     inline event asap();
@@ -299,7 +299,9 @@ private:
     // Quorums that `trigger_all` must come back to because they have more
     // coroutines to run here. Empty unless `trigger_all` is running.
     std::deque<detail::event_handle> triggering_;
-    std::vector<detail::event_handle> keepalives_;
+    // One coroutine per `keepalive()` event. Each holds a `driver_guard`
+    // until this driver has processed its event’s trigger.
+    std::vector<task<>> keepalives_;
 
     static constexpr uint32_t df_lock = 1;
     static constexpr uint32_t df_nonempty = 2;

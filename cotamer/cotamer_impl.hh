@@ -810,7 +810,9 @@ inline bool event_body::trigger_unlock(uint32_t f, driver* drv,
     // Unlock before triggering quorums to avoid deadlock with quorum
     // trigger_member (which acquires our lock).
     unlock(f | ef_triggered | (listeners_.empty() ? ef_empty : 0));
-    // Inform quorums.
+    // Inform quorums. This comes before the posts below: a driver that
+    // receives this event can rely on having already received any quorums
+    // that this trigger completed (`driver::keepalive()` depends on it).
     for (auto listener : quorums) {
         auto qb = listener_quorum(listener);
         qb->trigger_member(this, drv, coh);
@@ -1430,7 +1432,6 @@ inline bool driver::empty() const noexcept {
         && !fds_.has_update()
         && !lock_.load(std::memory_order_relaxed)
         && guard_count_ == 0
-        && keepalives_.empty()
         && !signal_waiting_;
 }
 
@@ -1452,12 +1453,6 @@ inline bool driver::clearing() const noexcept {
 
 inline unsigned driver::loop_session() const noexcept {
     return loop_session_;
-}
-
-inline void driver::keepalive(event e) {
-    if (!e.triggered()) {
-        keepalives_.emplace_back(std::move(e).handle());
-    }
 }
 
 inline void driver::asap(event e) {

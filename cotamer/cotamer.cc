@@ -139,7 +139,6 @@ driver::~driver() {
         || nfdctl_ != 0
         || lock_.load(std::memory_order_relaxed)
         || guard_count_ > 0
-        || !keepalives_.empty()
         || signals_) {
         // Clear any remaining events and coroutines
         clear();
@@ -179,11 +178,6 @@ bool driver::loop(looptype lt) {
             step_time();
         }
 
-        // remove dead keepalives
-        while (!keepalives_.empty() && keepalives_.back()->triggered()) {
-            keepalives_.pop_back();
-        }
-
         // if clearing, empty fds, keepalives, and timeouts
         if (clearing()) {
             process_clearing();
@@ -201,7 +195,6 @@ bool driver::loop(looptype lt) {
             && nfdctl_ == 0
             && !lock_.load(std::memory_order_relaxed)
             && guard_count_ == 0
-            && keepalives_.empty()
             && (!signals_ || !cull_signals())) {
             loop_session_ += loop_session_ & 1;
             return false;
@@ -284,6 +277,26 @@ void driver::finish_migrate() {
     }
 }
 
+// keepalive
+//    A keepalive is a coroutine that holds a `driver_guard` while it waits
+//    for its event. The guard is released when the driver resumes the
+//    coroutine, which it does together with every other coroutine that the
+//    event’s trigger woke on this driver. (Checking `e.triggered()` in the
+//    loop would release the loop too early: another thread’s trigger makes
+//    that true before it has posted the coroutines it woke.)
+
+static task<> keepalive_task(event e) {
+    driver_guard guard;
+    co_await e;
+}
+
+void driver::keepalive(event e) {
+    std::erase_if(keepalives_, [](const task<>& t) { return t.done(); });
+    if (!e.triggered()) {
+        keepalives_.push_back(keepalive_task(std::move(e)));
+    }
+}
+
 void driver::clear() {
     loop_session_ |= 1;
 }
@@ -309,6 +322,7 @@ void driver::process_clearing() {
         timed_.pop();
         trigger_all(eh);
     }
+
     // trigger all signal events
     if (signals_) {
         deliver_signals(true);

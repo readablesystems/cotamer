@@ -1681,7 +1681,7 @@ void test_trigger_publishes() {
 // triggered by a third. The awaiting driver cannot tell that the event will
 // trigger, so its loop() returns at once unless something keeps it running:
 // a driver_guard, until the guarded coroutine has run, or keepalive(), until
-// the event has triggered.
+// the coroutines woken by the event's trigger have run.
 void test_driver_guard_keepalive() {
     for (bool use_guard : {true, false}) {
         cot::event ev;
@@ -1709,7 +1709,7 @@ void test_driver_guard_keepalive() {
             phase.store(1, std::memory_order_release);
             cot::loop();
             assert(ev.triggered());
-            assert(t.done() || !use_guard);
+            assert(t.done());
 
             // let the trigger finish with this driver before it goes away
             while (phase.load(std::memory_order_acquire) < 2) {
@@ -1732,6 +1732,72 @@ void test_driver_guard_keepalive() {
         trigger.join();
     }
     std::cerr << "driver_guard_keepalive: ok\n";
+}
+
+// TEST: keepalive(e) keeps loop() running until the coroutines woken by e's
+// trigger have run, whether they wait for e itself or through a combinator.
+// Another thread triggers e, and the waiting thread runs its loop just once.
+// (The loop must not stop as soon as e reads as triggered: the triggering
+// thread makes that true before it posts the coroutines it woke.)
+void test_keepalive_trigger_race() {
+    for (bool combinator : {false, true}) {
+        for (int round = 0; round != 500; ++round) {
+            cot::event e;
+            std::atomic<bool> started{false};
+
+            std::thread waiter([&] {
+                auto direct = [](cot::event e) -> cot::task<> {
+                    co_await e;
+                };
+                auto combined = [](cot::event e) -> cot::task<> {
+                    cot::event never;
+                    co_await cot::any(e, never);
+                };
+
+                cot::keepalive(e);
+                auto t = combinator ? combined(e) : direct(e);
+                started.store(true, std::memory_order_release);
+                cot::loop();
+                assert(t.done());
+            });
+
+            while (!started.load(std::memory_order_acquire)) {
+            }
+            // vary when the trigger lands
+            for (volatile int spin = (round % 64) * 8; spin != 0; spin = spin - 1) {
+            }
+            e.trigger();
+            waiter.join();
+        }
+    }
+    std::cerr << "keepalive_trigger_race: ok\n";
+}
+
+// TEST: a real-time loop kept alive only by keepalive(e) blocks, and wakes
+// when another thread triggers e. (The driver must be listening for e:
+// otherwise the trigger tells it nothing, and the loop sleeps on.)
+void test_keepalive_wakes_loop() {
+    cot::event e;
+    std::atomic<bool> looping{false};
+    std::chrono::steady_clock::duration waited{};
+
+    std::thread waiter([&] {
+        cot::driver::current->set_clock(cot::clock::real_time);
+        cot::keepalive(e);
+        looping.store(true, std::memory_order_release);
+        auto start = std::chrono::steady_clock::now();
+        cot::loop();
+        waited = std::chrono::steady_clock::now() - start;
+    });
+
+    while (!looping.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(50)); // let it block
+    e.trigger();
+    waiter.join();
+    assert(waited < std::chrono::seconds(30));
+    std::cerr << "keepalive_wakes_loop: ok\n";
 }
 
 // TEST: the manual's nonblocking_stat(): a coroutine waits, under a
@@ -2086,6 +2152,8 @@ int main(int argc, char* argv[]) {
     run("torture_mutex_trylock", test_torture_mutex_trylock);
     run("thread_event_empty", test_thread_event_empty);
     run("driver_guard_keepalive", test_driver_guard_keepalive);
+    run("keepalive_trigger_race", test_keepalive_trigger_race);
+    run("keepalive_wakes_loop", test_keepalive_wakes_loop);
     run("nonblocking_stat", test_nonblocking_stat);
 
     if (ran == 0) {

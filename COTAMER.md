@@ -284,11 +284,10 @@ can be undefined behavior.
 
 Cotamer runs coroutines from its event loop, `cotamer::loop()`. Every
 application thread has its own thread-local driver (`cotamer::driver::current`);
-free functions like `cotamer::loop()` call into that driver. The `loop` function
-repeatedly runs unblocked tasks, triggers expired timer events, and checks for
-file descriptor events and signal events, blocking as appropriate. It runs until
-there’s nothing left for it to do: no unblocked tasks, no timers, and no file
-descriptor or signal interest.
+free functions like `cotamer::loop()` call into that driver. A driver’s `loop`
+function repeatedly runs unblocked tasks, triggers expired timer events, and
+checks for file descriptor events and signal events, blocking as appropriate
+and returning only when there’s nothing left to do.
 
 A `cotamer::driver_guard` token keeps `cotamer::loop()` alive and processing
 events even if the loop has no other work. This is useful when suspending on an
@@ -322,8 +321,8 @@ cot::task<struct stat> nonblocking_stat(std::string path) {
 }
 ```
 
-As an alternative to `cot::driver_guard`, the `cot::keepalive(event e)` function
-keeps the current driver loop alive until `e` triggers.
+Alternatively, the `cot::keepalive(event e)` function keeps the current driver
+loop alive until `e` triggers.
 
 The `cotamer::clear()` function causes a driver loop to exit even if it has
 outstanding events. `cotamer::clear()` unregisters all file descriptor events
