@@ -185,6 +185,8 @@ struct task_promise_base {
     bool forwarded_ = false;               // is task subject to cot::forward()?
     bool in_resolve_ = false;              // is resolve() currently driving me?
     driver* home_;                         // coroutine home driver
+    unsigned home_incarnation_;            // `home_->incarnation_` at creation
+    unsigned home_loop_session_;           // `home_->loop_session()` at suspension
     event_handle resolution_;              // resolution event (lazily created)
     event_handle interest_;                // interest event (lazily created)
     uintptr_t awaiter_ = 0UL;              // coroutine/event awaiting me
@@ -199,7 +201,8 @@ struct task_promise_base {
     // otherwise, if (awaiter_ & 1UL) != 0: (awaiter_ & ~1UL) is event_body address
 
     inline task_promise_base()
-        : home_(driver::current.get()) {
+        : home_(driver::current.get()),
+          home_incarnation_(home_ ? home_->incarnation_ : 0) {
         COTAMER_STAT_INCR(promises_allocated);
     }
     inline ~task_promise_base() {
@@ -250,6 +253,17 @@ struct task_promise_base {
     inline std::coroutine_handle<> prepare_awaiter(task_promise_base&);
     inline void clear_awaiter();
     inline void resolution_point();
+
+    inline void set_loop_session() {
+        // Remember the driver’s loop session, rounded up to even: a coroutine
+        // that suspends while the driver is clearing may resume after clearing
+        // completes.
+        auto ls = home_->loop_session();
+        home_loop_session_ = ls + (ls & 1);
+    }
+    inline bool check_loop_session() const {
+        return home_->loop_session() == home_loop_session_;
+    }
 
     // Coroutine functionality common to any task<T>:
     // - Behavior when coroutine starts (here, run eagerly):
@@ -770,8 +784,12 @@ inline bool event_body::trigger_unlock(uint32_t f, driver* drv,
         auto lcoh = listener_coroutine(*lit);
         driver* ldrv = lcoh.promise().home_;
         // When called via `driver_trigger`, return the first coroutine for
-        // that driver for immediate execution
-        if (ldrv == drv && !*coh) {
+        // that driver for immediate execution. (A coroutine from an earlier
+        // incarnation of `drv` belongs to a thread that has exited and never
+        // runs again; it stays listed until `driver_trigger` drops it.)
+        if (ldrv == drv
+            && !*coh
+            && lcoh.promise().home_incarnation_ == drv->incarnation_) {
             *coh = lcoh;
             continue;
         }
@@ -835,11 +853,20 @@ inline std::coroutine_handle<> event_body::driver_trigger(driver* drv) {
     }
     // Otherwise, already triggered, but a coroutine for this driver may
     // remain.
-    for (auto& l : listeners_) {
-        if (listener_coroutine(l).promise().home_ == drv) {
-            coh = listener_coroutine(l);
-            l = listeners_.back();
-            listeners_.pop_back();
+    for (auto it = listeners_.begin(); it != listeners_.end(); ) {
+        auto& promise = listener_coroutine(*it).promise();
+        if (promise.home_ != drv) {
+            ++it;
+            continue;
+        }
+        // (a coroutine from an earlier incarnation is dropped, not run)
+        bool live = promise.home_incarnation_ == drv->incarnation_;
+        if (live) {
+            coh = listener_coroutine(*it);
+        }
+        *it = listeners_.back();
+        listeners_.pop_back();
+        if (live) {
             break;
         }
     }
@@ -933,7 +960,6 @@ inline bool event_handle::idle() const noexcept {
 struct task_event_awaiter {
     event_handle eh_;
     std::coroutine_handle<task_promise_base> coroutine_;
-    unsigned generation_ = 0;   // driver generation the coroutine may resume in
 
     ~task_event_awaiter() {
         if (coroutine_) {
@@ -955,11 +981,7 @@ struct task_event_awaiter {
             return false;
         }
         coroutine_ = task_promise_base::convert_handle(awaiting);
-        // Remember the driver's generation, rounded up to even: a coroutine
-        // that suspends while the driver is clearing may resume once
-        // clearing completes, but not before.
-        unsigned gen = coroutine_.promise().home_->generation();
-        generation_ = gen + (gen & 1);
+        coroutine_.promise().set_loop_session();
         eb->add_listener_unlock(coroutine_, ef);
         return true;
     }
@@ -967,8 +989,7 @@ struct task_event_awaiter {
         // Check if our driver is being cleared, or has been cleared since we
         // suspended. Either can only happen if we suspended
         // ((bool) coroutine_).
-        bool clearing = coroutine_
-            && coroutine_.promise().home_->generation() != generation_;
+        bool clearing = coroutine_ && !coroutine_.promise().check_loop_session();
         // Optimization: Don't call remove_listener, which will do nothing
         coroutine_ = nullptr;
         // Recover memory when clearing a driver (for instance, if a test exits
@@ -1092,8 +1113,9 @@ inline event task_promise_base::resolution() {
 // call `awaitee.promise().prepare_awaiter(awaiter.promise())`
 
 inline std::coroutine_handle<> task_promise_base::prepare_awaiter(task_promise_base& awaiter) {
-    // check task compatibility: same driver, awaitee not detached
-    if (home_ != awaiter.home_) {
+    // check task compatibility: same driver, same incarnation, awaitee not
+    // detached
+    if (home_ != awaiter.home_ || home_incarnation_ != awaiter.home_incarnation_) {
         fatal(cotamer_errc::cross_driver_await);
     } else if (detached_) {
         fatal(cotamer_errc::empty_await);
@@ -1412,12 +1434,24 @@ inline bool driver::empty() const noexcept {
         && !signal_waiting_;
 }
 
-inline bool driver::clearing() const noexcept {
-    return clear_generation_ & 1;
+inline driver::current_ptr::current_ptr()
+    : drv_(driver::acquire()) {
 }
 
-inline unsigned driver::generation() const noexcept {
-    return clear_generation_;
+inline driver::current_ptr::~current_ptr() {
+    drv_->retire();
+    // Thread-local destructors that run later must see no driver. The store
+    // is volatile because this object’s lifetime is ending, so a compiler
+    // may drop an ordinary store.
+    static_cast<driver* volatile&>(drv_) = nullptr;
+}
+
+inline bool driver::clearing() const noexcept {
+    return loop_session_ & 1;
+}
+
+inline unsigned driver::loop_session() const noexcept {
+    return loop_session_;
 }
 
 inline void driver::keepalive(event e) {
@@ -1495,14 +1529,16 @@ inline bool driver::poll() {
 
 
 // driver_guard
-//    A guard counts toward `guard_count_` only within the clear generation
-//    in which it was created; clearing zeroes the count.
+//    A guard counts toward `guard_count_` only within the loop session in
+//    which it was created, and is released only on its driver’s thread.
+//    Elsewhere (for instance, when a thread destroys a coroutine left by a
+//    thread that has exited) releasing it does nothing.
 
 inline driver_guard::driver_guard() {
     auto drv = driver::current.get();
     if (drv && !drv->clearing()) {
         drv_ = drv;
-        clear_generation_ = drv->clear_generation_;
+        loop_session_ = drv->loop_session();
         ++drv->guard_count_;
     } else {
         drv_ = nullptr;
@@ -1510,7 +1546,9 @@ inline driver_guard::driver_guard() {
 }
 
 inline void driver_guard::release() {
-    if (drv_ && drv_->clear_generation_ == clear_generation_) {
+    if (drv_
+        && drv_ == driver::current.get()
+        && drv_->loop_session() == loop_session_) {
         --drv_->guard_count_;
     }
 }
@@ -1521,14 +1559,14 @@ inline driver_guard::~driver_guard() {
 
 inline driver_guard::driver_guard(driver_guard&& x)
     : drv_(std::exchange(x.drv_, nullptr)),
-      clear_generation_(x.clear_generation_) {
+      loop_session_(x.loop_session_) {
 }
 
 inline driver_guard& driver_guard::operator=(driver_guard&& x) {
     if (this != &x) {
         release();
         drv_ = std::exchange(x.drv_, nullptr);
-        clear_generation_ = x.clear_generation_;
+        loop_session_ = x.loop_session_;
     }
     return *this;
 }

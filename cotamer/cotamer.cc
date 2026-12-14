@@ -35,16 +35,14 @@ inline void driver::migrate_wake() {
 }
 
 // migrate_asap, migrate_fd_close
-//    Wake the driver while holding its lock. Once we unlock, the driver can
-//    process the migrated work, exit its loop, and be destroyed, closing the
-//    wake fd (and freeing `wakefd_`) under us. If `df_nonempty` is already
-//    set, an earlier migration's wake is still pending (it was also written
-//    under the lock), so skip the syscall.
+//    Wake the driver while holding its lock. Waking involves a system call
+//    unless `df_nonempty` is already set. Retired drivers are not awoken;
+//    the migrated event will be freed on driver reuse.
 
 void driver::migrate_asap(detail::event_handle eh) {
     auto df = lock();
     migrate_.emplace_back(std::move(eh));
-    if (!(df & df_nonempty)) {
+    if (!(df & (df_nonempty | df_retired))) {
         migrate_wake();
     }
     unlock(df | driver::df_nonempty);
@@ -53,7 +51,7 @@ void driver::migrate_asap(detail::event_handle eh) {
 void driver::migrate_fd_close(int base_fd) {
     auto df = lock();
     migrate_fd_close_.emplace_back(base_fd);
-    if (!(df & df_nonempty)) {
+    if (!(df & (df_nonempty | df_retired))) {
         migrate_wake();
     }
     unlock(df | driver::df_nonempty);
@@ -62,8 +60,73 @@ void driver::migrate_fd_close(int base_fd) {
 
 // driver methods
 
-thread_local std::unique_ptr<driver> driver::current{new driver};
+thread_local driver::current_ptr driver::current;
 std::atomic<bool> driver::global_real_time;
+std::atomic<bool> driver::retired_lock;
+driver* driver::retired;
+
+// Return a driver for a new thread: a retired one if there is one.
+driver* driver::acquire() {
+    while (retired_lock.exchange(true, std::memory_order_acquire)) {
+        detail::spinlock_hint();
+    }
+    driver* drv = retired;
+    if (drv) {
+        retired = drv->next_retired_;
+    }
+    retired_lock.store(false, std::memory_order_release);
+    if (!drv) {
+        return new driver;
+    }
+    drv->reinitialize();
+    // Discard what migrated while the driver was retired. It was meant for
+    // the thread that exited: those coroutines never run, and those file
+    // descriptor numbers may mean something else to this thread.
+    std::vector<detail::event_handle> migrate;
+    drv->lock();
+    migrate.swap(drv->migrate_);
+    drv->migrate_fd_close_.clear();
+    drv->unlock(0);
+    return drv;
+}
+
+// Called when the driver's thread exits. The driver is not freed, because
+// coroutines, guards, and other threads may still hold pointers to it.
+void driver::retire() {
+    // Advance the loop session and clear any remaining events
+    clear();
+    loop();
+    // Coroutines left over never run again: start a new incarnation.
+    // Advance the loop session too (for defense in depth).
+    ++incarnation_;
+    loop_session_ += 2;
+    if (signals_) {
+        close_signals();
+    }
+    fds_.deref_all(this);
+    std::destroy_at(&fds_);
+    std::construct_at(&fds_);
+    fdctl_.clear();
+
+    // From here on, other threads' migrations wake nobody.
+    unlock(lock() | df_retired);
+
+    if (internal_wakefd_ >= 0) {
+        ::close(internal_wakefd_);
+        internal_wakefd_ = -1;
+    }
+    if (pollfd_ >= 0) {
+        ::close(pollfd_);
+        pollfd_ = -1;
+    }
+
+    while (retired_lock.exchange(true, std::memory_order_acquire)) {
+        detail::spinlock_hint();
+    }
+    next_retired_ = retired;
+    retired = this;
+    retired_lock.store(false, std::memory_order_release);
+}
 
 driver::driver()
     : real_time_(global_real_time.load(std::memory_order_relaxed)) {
@@ -140,7 +203,7 @@ bool driver::loop(looptype lt) {
             && guard_count_ == 0
             && keepalives_.empty()
             && (!signals_ || !cull_signals())) {
-            clear_generation_ += clear_generation_ & 1;
+            loop_session_ += loop_session_ & 1;
             return false;
         }
 
@@ -222,7 +285,7 @@ void driver::finish_migrate() {
 }
 
 void driver::clear() {
-    clear_generation_ |= 1;
+    loop_session_ |= 1;
 }
 
 void driver::process_clearing() {
@@ -291,8 +354,9 @@ bool task_promise_base::resolve() {
             // not linked another task to it; it cannot be resolved yet
             return false;
         }
-        // a task can be resolved only on its home driver
-        if (home_ != driver::current.get()) {
+        // a task can be resolved only on its home driver, by the thread that
+        // created it
+        if (home_ != driver::current.get() || home_incarnation_ != home_->incarnation_) {
             fatal(cotamer_errc::cross_driver_await);
         }
         // move past resolution point and clear stale resolution event

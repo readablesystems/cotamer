@@ -1423,6 +1423,27 @@ void test_reset_dns_lookup() {
 }
 
 
+// TEST: a thread exits while tcp_connect() waits for its DNS helper thread.
+// The helper finishes later; the waiting coroutine never resumes.
+static cot::task<> exit_dns_waiter(std::atomic<bool>* resumed) {
+    auto f = co_await cot::tcp_connect("localhost:9");
+    resumed->store(true);
+}
+
+void test_thread_exit_dns_lookup() {
+    std::atomic<bool> resumed{false};
+    std::optional<cot::task<>> t;
+    std::thread([&] {
+        t.emplace(exit_dns_waiter(&resumed));
+    }).join();
+    // give the helper thread time to finish and trigger its notifier
+    std::this_thread::sleep_for(100ms);
+    assert(!resumed.load());
+    t.reset();
+    std::cerr << "thread_exit_dns_lookup: ok\n";
+}
+
+
 // TEST: virtual time advances while an idle fd is watched
 void test_virtual_time_idle_fd() {
     cot::set_clock(cot::clock::virtual_time);
@@ -2735,6 +2756,7 @@ int main(int argc, char* argv[]) {
 
     run_threaded("clear_with_fd_events", test_clear_with_fd_events);
     run_threaded("reset_dns_lookup", test_reset_dns_lookup);
+    run_threaded("thread_exit_dns_lookup", test_thread_exit_dns_lookup);
     run_threaded("virtual_time_idle_fd", test_virtual_time_idle_fd);
     run_threaded("virtual_time_closed", test_virtual_time_closed);
     run_threaded("close_wakes_reader", test_close_wakes_reader);

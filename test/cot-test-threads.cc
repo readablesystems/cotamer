@@ -1778,6 +1778,260 @@ void test_nonblocking_stat() {
     std::cerr << "nonblocking_stat: ok\n";
 }
 
+// Coroutines for the thread-exit tests. They take their arguments by value:
+// nothing on the exiting thread's stack may be referenced afterwards.
+static cot::task<> exit_waiter(cot::event e, std::atomic<bool>* resumed) {
+    co_await e;
+    resumed->store(true);
+}
+
+static cot::task<> exit_sleeper(std::shared_ptr<int>) {
+    co_await cot::after(std::chrono::hours(1));
+}
+
+// TEST: a coroutine whose thread has exited never runs again, whether its
+// driver is still retired or a new thread has taken it over. Triggering the
+// coroutine's event and destroying the coroutine are both safe.
+void test_thread_exit_event_waiter() {
+    for (int adopt = 0; adopt != 2; ++adopt) {
+        cot::event e;
+        std::atomic<bool> resumed{false};
+        cot::task<> t;
+        cot::driver* drv = nullptr;
+        std::thread([&] {
+            drv = cot::driver::current.get();
+            t = exit_waiter(e, &resumed);
+            cot::loop();
+        }).join();
+        assert(!t.done());
+
+        if (!adopt) {
+            e.trigger();
+            cot::loop();
+        } else {
+            // a new thread takes over the driver, then runs its loop after
+            // the event has triggered
+            std::atomic<int> state{0};
+            std::thread nt([&] {
+                assert(cot::driver::current.get() == drv);
+                state.store(1, std::memory_order_release);
+                while (state.load(std::memory_order_acquire) != 2) {
+                    std::this_thread::yield();
+                }
+                cot::loop();
+                // an event this thread triggers doesn't run it either
+                cot::event e2;
+                std::atomic<bool> resumed2{false};
+                auto t2 = exit_waiter(e2, &resumed2);
+                e2.trigger();
+                cot::loop();
+                assert(resumed2.load());
+            });
+            while (state.load(std::memory_order_acquire) != 1) {
+                std::this_thread::yield();
+            }
+            e.trigger();
+            state.store(2, std::memory_order_release);
+            nt.join();
+        }
+        assert(!resumed.load() && !t.done());
+        t = cot::task<>();
+    }
+    std::cerr << "test_thread_exit_event_waiter: ok\n";
+}
+
+// TEST: a driver_guard left over from a thread that has exited does not
+// count against, and cannot uncount, the thread that takes over its driver
+void test_thread_exit_driver_guard() {
+    std::optional<cot::driver_guard> g;
+    cot::driver* drv = nullptr;
+    std::thread([&] {
+        drv = cot::driver::current.get();
+        g.emplace();
+        assert(!drv->empty());
+    }).join();
+    std::thread([&] {
+        assert(cot::driver::current.get() == drv && drv->empty());
+        cot::driver_guard mine;
+        assert(!drv->empty());
+        g.reset();
+        assert(!drv->empty());
+    }).join();
+    std::cerr << "test_thread_exit_driver_guard: ok\n";
+}
+
+// TEST: an event triggered while its waiter's thread is exiting
+void test_thread_exit_trigger_race() {
+    constexpr int ROUNDS = 2000;
+    for (int round = 0; round != ROUNDS; ++round) {
+        cot::event e;
+        std::atomic<bool> resumed{false}, started{false};
+        std::optional<cot::task<>> t;
+        std::thread th([&] {
+            t.emplace(exit_waiter(e, &resumed));
+            started.store(true, std::memory_order_release);
+            if (round % 2) {
+                cot::poll();
+            }
+        });
+        while (!started.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+        e.trigger();
+        th.join();
+        t.reset();
+    }
+    std::cerr << "test_thread_exit_trigger_race: ok\n";
+}
+
+
+// swallows the clearing exception, then waits on `e`
+cot::task<> exit_stubborn_waiter(cot::event e, std::atomic<int>* stage) {
+    try {
+        co_await cot::after(std::chrono::hours(1));
+    } catch (...) {
+        stage->store(1);
+    }
+    co_await e;
+    stage->store(2);
+}
+
+cot::task<> exit_late_waiter(cot::event e, std::atomic<int>* stage) {
+    stage->store(1);
+    co_await e;
+    stage->store(2);
+}
+
+// starts `exit_late_waiter` when destroyed
+struct exit_spawner {
+    cot::event e;
+    std::atomic<int>* stage;
+    cot::task<>* task;
+    cot::driver** drv;
+    ~exit_spawner() {
+        *drv = cot::driver::current.get();
+        *task = exit_late_waiter(e, stage);
+    }
+};
+
+cot::task<> exit_spawning_sleeper(cot::event e, std::atomic<int>* stage,
+                                  cot::task<>* task, cot::driver** drv) {
+    exit_spawner spawner{e, stage, task, drv};
+    co_await cot::after(std::chrono::hours(1));
+}
+
+// TEST: coroutines unwound when their thread exits can still use the
+// thread's driver. One catches the exception and waits again; another has a
+// destructor that starts a new coroutine. None of them runs afterwards, even
+// on a thread that takes the driver over.
+void test_thread_exit_unwind() {
+    cot::event e;
+    std::atomic<int> stubborn{0}, late{0};
+    cot::task<> stubborn_task, late_task;
+    cot::driver* drv = nullptr;
+    cot::driver* unwind_drv = nullptr;
+    std::thread([&] {
+        drv = cot::driver::current.get();
+        stubborn_task = exit_stubborn_waiter(e, &stubborn);
+        exit_spawning_sleeper(e, &late, &late_task, &unwind_drv).detach();
+    }).join();
+    assert(unwind_drv == drv);
+    assert(stubborn.load() == 1 && late.load() == 1);
+
+    std::atomic<int> state{0};
+    std::thread nt([&] {
+        assert(cot::driver::current.get() == drv);
+        state.store(1, std::memory_order_release);
+        while (state.load(std::memory_order_acquire) != 2) {
+            std::this_thread::yield();
+        }
+        cot::loop();
+    });
+    while (state.load(std::memory_order_acquire) != 1) {
+        std::this_thread::yield();
+    }
+    e.trigger();
+    state.store(2, std::memory_order_release);
+    nt.join();
+    assert(stubborn.load() == 1 && late.load() == 1);
+    assert(!stubborn_task.done() && !late_task.done());
+    stubborn_task = cot::task<>();
+    late_task = cot::task<>();
+    std::cerr << "test_thread_exit_unwind: ok\n";
+}
+
+// records whether its thread still has a driver when it is destroyed
+struct exit_driver_observer {
+    std::atomic<int>* result = nullptr;
+    ~exit_driver_observer() {
+        result->store(cot::driver::current.get() ? 2 : 1);
+    }
+};
+
+// TEST: a thread has no driver once its driver has retired. Thread-local
+// objects destroyed after that see a null `driver::current`, not the
+// retired driver.
+void test_thread_exit_no_driver() {
+    std::atomic<int> result{0};
+    std::thread([&] {
+        // constructed before the thread's driver, so destroyed after it
+        thread_local exit_driver_observer observer;
+        observer.result = &result;
+        cot::driver* drv = cot::driver::current.get();
+        assert(drv);
+        (void) drv;
+    }).join();
+    assert(result.load() == 1);
+    std::cerr << "test_thread_exit_no_driver: ok\n";
+}
+
+// TEST: a later thread reuses the driver of a thread that has exited, in
+// its initial state; threads alive at the same time have different drivers
+void test_driver_reuse() {
+    cot::driver* first = nullptr;
+    auto frame = std::make_shared<int>(0);
+    std::vector<std::unique_ptr<cot::driver_guard>> guards;
+    for (int i = 0; i != 100; ++i) {
+        std::thread([&] {
+            auto drv = cot::driver::current.get();
+            if (!first) {
+                first = drv;
+            }
+            assert(drv == first && drv->empty());
+            assert(drv->clock() == cot::clock::virtual_time);
+            assert(cot::steady_now().time_since_epoch() == cot::duration::zero());
+            // advance the clock, and leave a coroutine and a guard behind
+            auto t = exit_sleeper(nullptr);
+            cot::loop();
+            assert(t.done() && cot::steady_now().time_since_epoch() >= std::chrono::hours(1));
+            exit_sleeper(frame).detach();
+            guards.push_back(std::make_unique<cot::driver_guard>());
+        }).join();
+        assert(frame.use_count() == 1); // the thread's exit cleared the sleeper
+    }
+
+    std::atomic<cot::driver*> drvs[2] = {nullptr, nullptr};
+    std::atomic<bool> go{false};
+    auto body = [&](int i) {
+        drvs[i].store(cot::driver::current.get(), std::memory_order_release);
+        while (!go.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+    };
+    std::thread t0(body, 0), t1(body, 1);
+    while (!drvs[0].load(std::memory_order_acquire)
+           || !drvs[1].load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+    }
+    assert(drvs[0].load() != drvs[1].load());
+    assert(drvs[0].load() != cot::driver::current.get()
+           && drvs[1].load() != cot::driver::current.get());
+    go.store(true, std::memory_order_release);
+    t0.join();
+    t1.join();
+    std::cerr << "test_driver_reuse: ok\n";
+}
+
 int main(int argc, char* argv[]) {
     unsigned ran = 0;
 
@@ -1797,6 +2051,12 @@ int main(int argc, char* argv[]) {
     run("cross_thread_trigger", test_cross_thread_trigger);
     run("trigger_publishes", test_trigger_publishes);
     run("event_waiters_two_drivers", test_event_waiters_two_drivers);
+    run("thread_exit_event_waiter", test_thread_exit_event_waiter);
+    run("thread_exit_driver_guard", test_thread_exit_driver_guard);
+    run("thread_exit_trigger_race", test_thread_exit_trigger_race);
+    run("thread_exit_unwind", test_thread_exit_unwind);
+    run("thread_exit_no_driver", test_thread_exit_no_driver);
+    run("driver_reuse", test_driver_reuse);
     run("user_flags_vs_lock", test_user_flags_vs_lock);
     run("fd_deref_race", test_fd_deref_race);
     run("lock_drop_vs_grant", test_lock_drop_vs_grant);

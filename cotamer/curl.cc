@@ -36,7 +36,7 @@ public:
 
 private:
     CURLM* multi_;
-    unsigned generation_;     // driver generation when constructed
+    unsigned loop_session_;     // driver loop session when constructed
 
     // timer management
     event expiry_;
@@ -74,7 +74,7 @@ std::shared_ptr<curl_driver> curl_driver::current() {
     // A `curl_driver` runs coroutines on the Cotamer driver; if that driver
     // has been cleared since, they are gone, so start afresh.
     if (!current_curl_driver
-        || current_curl_driver->generation_ != driver::current->generation()) {
+        || current_curl_driver->loop_session_ != driver::current->loop_session()) {
         current_curl_driver.reset(new curl_driver);
     }
     return current_curl_driver;
@@ -86,7 +86,7 @@ curl_driver::curl_driver() {
         curl_global_init(CURL_GLOBAL_DEFAULT);
     });
     multi_ = curl_multi_init();
-    generation_ = driver::current->generation();
+    loop_session_ = driver::current->loop_session();
     curl_multi_setopt(multi_, CURLMOPT_SOCKETFUNCTION, &socket_cb);
     curl_multi_setopt(multi_, CURLMOPT_SOCKETDATA, this);
     curl_multi_setopt(multi_, CURLMOPT_TIMERFUNCTION, &timer_cb);

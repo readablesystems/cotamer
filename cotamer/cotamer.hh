@@ -247,19 +247,37 @@ public:
 
     void clear();
     inline bool clearing() const noexcept;
-    inline unsigned generation() const noexcept;
+    inline unsigned loop_session() const noexcept;
 
     // introspection
     inline size_t timer_size() const noexcept;
     inline unsigned nfdctl() const noexcept;
     inline const detail::fd_event_set& fds() const noexcept;
 
-    static thread_local std::unique_ptr<driver> current;
+    // Pointer to the current thread's driver. Drivers are never freed: when
+    // a thread exits, its driver is retired, and a later thread may reuse
+    // it. The pointer stays valid while the driver retires, so coroutines
+    // that are unwound then can still use it.
+    class current_ptr {
+    public:
+        inline current_ptr();
+        inline ~current_ptr();
+        current_ptr(const current_ptr&) = delete;
+        current_ptr& operator=(const current_ptr&) = delete;
+        driver* get() const noexcept { return drv_; }
+        driver* operator->() const noexcept { return drv_; }
+        driver& operator*() const noexcept { return *drv_; }
+        explicit operator bool() const noexcept { return drv_ != nullptr; }
+    private:
+        driver* drv_;
+    };
+    static thread_local current_ptr current;
 
 private:
     friend struct detail::event_body;
     friend struct detail::fd_body;
     friend class driver_guard;
+    friend struct detail::task_promise_base;
     friend struct detail::task_final_awaiter;
     friend void reset();
     friend void set_clock(cotamer::clock);
@@ -267,10 +285,15 @@ private:
     steady_time_point snow_;
     bool real_time_ = false;
     int guard_count_ = 0;
-    // Incremented when `clear()` starts and again when clearing completes,
-    // so an odd value means the driver is clearing. Guards and suspended
-    // coroutines remember a generation; they are stale once it has changed.
-    unsigned clear_generation_ = 0;
+    // Incremented when the driver is retired. A coroutine created in an
+    // earlier incarnation belongs to a thread that has exited; it is never
+    // resumed, not even to unwind.
+    unsigned incarnation_ = 0;
+    // Identifies the currently running loop. Incremented once when `clear()`
+    // starts and again when it completes; an odd value means the driver is
+    // actively clearing. Accessed only by the driver’s thread. A coroutine
+    // that suspended in an earlier session is unwound when it resumes.
+    unsigned loop_session_ = 0;
     std::deque<detail::event_handle> asap_;
     timer_heap<detail::event_handle> timed_;
     // Quorums that `trigger_all` must come back to because they have more
@@ -280,6 +303,7 @@ private:
 
     static constexpr uint32_t df_lock = 1;
     static constexpr uint32_t df_nonempty = 2;
+    static constexpr uint32_t df_retired = 4;   // no thread to wake
     std::atomic<uint32_t> lock_ = 0;
     std::atomic<int> wakefd_ = -1;
     std::vector<detail::event_handle> migrate_;
@@ -294,6 +318,14 @@ private:
     bool signal_waiting_ = false;      // a non-weak signal wait exists
 
     static std::atomic<bool> global_real_time;
+
+    // retired drivers, linked by `next_retired_`; `retired_lock` is a
+    // spinlock
+    driver* next_retired_ = nullptr;
+    static std::atomic<bool> retired_lock;
+    static driver* retired;
+    static driver* acquire();
+    void retire();
 
     static constexpr size_t asap_quota = 0x1000; // run at most 4096 ASAP tasks per poll()
 
@@ -367,7 +399,7 @@ public:
 
 private:
     driver* drv_;
-    unsigned clear_generation_ = 0;
+    unsigned loop_session_ = 0;
 
     inline void release();
 };
