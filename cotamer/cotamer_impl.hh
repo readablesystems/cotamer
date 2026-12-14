@@ -2003,10 +2003,14 @@ inline void clear() {
 }
 
 inline uint32_t driver::lock() {
+    // The exchange is `seq_cst` for the sake of `migrate_wake()`, which reads
+    // `wakefd_` after taking the lock, while `watch_fds()` writes `wakefd_`
+    // and then reads `lock_`. With weaker ordering both could miss the
+    // other’s write, and the driver would block with work posted to it.
     while (true) {
         uint32_t flags = lock_.load(std::memory_order_relaxed);
         if ((flags & df_lock) == 0
-            && lock_.compare_exchange_weak(flags, flags | df_lock, std::memory_order_acquire, std::memory_order_relaxed)) {
+            && lock_.compare_exchange_weak(flags, flags | df_lock, std::memory_order_seq_cst, std::memory_order_relaxed)) {
             return flags;
         }
         detail::spinlock_hint();

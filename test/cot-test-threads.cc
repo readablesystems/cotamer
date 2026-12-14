@@ -2,6 +2,7 @@
 #include <atomic>
 #include <cassert>
 #include <cstring>
+#include <ctime>
 #include <iostream>
 #include <memory>
 #include <optional>
@@ -1800,6 +1801,69 @@ void test_keepalive_wakes_loop() {
     std::cerr << "keepalive_wakes_loop: ok\n";
 }
 
+// TEST: a virtual-time loop with nothing to run and no timers blocks, rather
+// than spinning, until another thread or a file descriptor gives it work
+void test_virtual_idle_blocks() {
+    // CPU seconds used by the whole process while `f` runs
+    auto cpu_during = [](auto f) {
+        std::clock_t start = std::clock();
+        f();
+        return double(std::clock() - start) / CLOCKS_PER_SEC;
+    };
+
+    // kept alive by a `driver_guard`; woken by another thread's trigger
+    {
+        cot::event e;
+        bool woken = false;
+        std::thread th([&] {
+            auto fn = [&]() -> cot::task<> {
+                cot::driver_guard guard;
+                co_await e;
+                woken = true;
+            };
+            auto t = fn();
+            cot::loop();
+            assert(t.done());
+        });
+        double cpu = cpu_during([] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(400));
+        });
+        e.trigger();
+        th.join();
+        assert(woken);
+        assert(cpu < 0.2);
+    }
+
+    // waiting on a file descriptor; woken when it becomes readable
+    {
+        int pfd[2];
+        int r = pipe(pfd);
+        assert(r == 0);
+        cot::fd rf(pfd[0]);
+        cot::set_nonblocking(rf);
+        char ch = 0;
+        auto fn = [&]() -> cot::task<> {
+            auto n = co_await cot::read(rf, &ch, 1);
+            assert(n && *n == 1);
+        };
+        auto t = fn();
+        std::thread th([&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(400));
+            ssize_t n = write(pfd[1], "x", 1);
+            assert(n == 1);
+        });
+        auto start = cot::steady_now();
+        double cpu = cpu_during([] { cot::loop(); });
+        th.join();
+        close(pfd[1]);
+        assert(t.done() && ch == 'x');
+        assert(cpu < 0.2);
+        // the virtual clock moved only by steps, not by the time we waited
+        assert(cot::steady_now() - start < std::chrono::milliseconds(1));
+    }
+    std::cerr << "virtual_idle_blocks: ok\n";
+}
+
 // TEST: the manual's nonblocking_stat(): a coroutine waits, under a
 // driver_guard, for a result that another thread computes
 static cot::task<struct stat> nonblocking_stat(std::string path) {
@@ -2154,6 +2218,7 @@ int main(int argc, char* argv[]) {
     run("driver_guard_keepalive", test_driver_guard_keepalive);
     run("keepalive_trigger_race", test_keepalive_trigger_race);
     run("keepalive_wakes_loop", test_keepalive_wakes_loop);
+    run("virtual_idle_blocks", test_virtual_idle_blocks);
     run("nonblocking_stat", test_nonblocking_stat);
 
     if (ran == 0) {

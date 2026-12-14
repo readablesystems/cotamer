@@ -200,10 +200,11 @@ bool driver::loop(looptype lt) {
             return false;
         }
 
-        // compute timeout
+        // compute timeout (virtual time never waits for a timer: the clock
+        // jumps to it below)
         duration timeout;
         if (!asap_.empty()
-            || !real_time_
+            || (!real_time_ && !timed_.empty())
             || lock_.load(std::memory_order_relaxed)
             || lt == looptype::poll
             || clearing()) {
