@@ -497,7 +497,7 @@ struct event_body {
         return flags_.load(std::memory_order_relaxed);
     }
 
-    void set_flags(uint32_t kind, uint32_t userf) {
+    void set_flags([[maybe_unused]] uint32_t kind, uint32_t userf) {
         assert(kind == (relaxed_flags() & efm_kind) && !(userf & ~efm_user));
         while (true) {
             // wait for any lock holder, whose unlock() would overwrite us
